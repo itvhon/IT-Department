@@ -1,4 +1,16 @@
 import {
+  collection,
+  deleteDoc,
+  doc,
+  getDocs,
+  onSnapshot,
+  query,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  where,
+} from 'firebase/firestore';
+import {
   AssetBundle,
   CmmsDatabase,
   GoogleSheetLink,
@@ -11,10 +23,29 @@ import {
   DEFAULT_GOOGLE_SHEET_LINKS,
   SEED_DATABASE,
 } from '../data/seedData';
-import { authedApiFetch, getAuthToken } from './auth';
+import { OperationType, auth, db, handleFirestoreError } from '../firebase';
+import { ensureUserProfileReady } from './auth';
 
 const STORAGE_KEY = 'opsmaint_cmms_db_v1';
 const THEME_KEY = 'opsmaint_cmms_theme';
+const CHUNK_SIZE = 300;
+
+const CMMS_SECTION_KEYS = [
+  'assets',
+  'maintenanceTasks',
+  'spareParts',
+  'disposalItems',
+  'anydeskEntries',
+  'radioEntries',
+  'wifiAuthorizedDevices',
+  'wifiVouchers',
+  'helpdeskReports',
+  'helpdeskTickets',
+  'googleSheetLinks',
+  'assetBundles',
+] as const;
+
+type CmmsSectionKey = (typeof CMMS_SECTION_KEYS)[number];
 
 export interface CmmsStorageAdapter {
   readonly providerName: string;
@@ -23,24 +54,94 @@ export interface CmmsStorageAdapter {
   reset(): Promise<CmmsDatabase>;
 }
 
-class ServerApiCmmsAdapter implements CmmsStorageAdapter {
-  readonly providerName = 'server-api';
+function sanitizeFirestoreValue<T>(value: T): T {
+  if (value === null || value === undefined) {
+    return null as T;
+  }
+  if (Array.isArray(value)) {
+    return value
+      .filter((item) => item !== undefined)
+      .map((item) => sanitizeFirestoreValue(item)) as unknown as T;
+  }
+  if (typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (v === undefined) continue;
+      out[k] = sanitizeFirestoreValue(v);
+    }
+    return out as T;
+  }
+  return value;
+}
+
+function isOfflineFirestoreError(err: unknown): boolean {
+  const msg =
+    err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
+  return (
+    msg.includes('offline') ||
+    msg.includes('unavailable') ||
+    msg.includes('network')
+  );
+}
+
+class FirestoreCmmsAdapter implements CmmsStorageAdapter {
+  readonly providerName = 'firebase-firestore';
   private saveQueue: Promise<void> = Promise.resolve();
+  private knownChunkIdsByUid = new Map<string, Set<string>>();
 
   async load(): Promise<CmmsDatabase> {
-    if (getAuthToken()) {
+    const uid = await ensureUserProfileReady();
+    if (uid) {
+      const path = `users/${uid}/cmmsSections`;
       try {
-        const res = await authedApiFetch<{ database?: Partial<CmmsDatabase> }>(
-          '/api/cmms/state',
-          { method: 'GET' }
+        const q = query(
+          collection(db, 'users', uid, 'cmmsSections'),
+          where('ownerId', '==', uid)
         );
-        if (res.ok && res.data.database) {
-          const normalized = normalizeDatabase(res.data.database);
+        const snapshot = await getDocs(q);
+        const knownIds = new Set<string>();
+        const sectionChunks = new Map<
+          string,
+          Array<{ chunkIndex: number; items: unknown[] }>
+        >();
+
+        snapshot.forEach((docSnap) => {
+          knownIds.add(docSnap.id);
+          const data = docSnap.data() as {
+            section?: string;
+            chunkIndex?: number;
+            items?: unknown[];
+          };
+          if (data?.section && Array.isArray(data.items)) {
+            const list = sectionChunks.get(data.section) ?? [];
+            list.push({
+              chunkIndex: typeof data.chunkIndex === 'number' ? data.chunkIndex : 0,
+              items: data.items,
+            });
+            sectionChunks.set(data.section, list);
+          }
+        });
+
+        this.knownChunkIdsByUid.set(uid, knownIds);
+
+        if (snapshot.size > 0) {
+          const assembled: Partial<CmmsDatabase> = {};
+          for (const key of CMMS_SECTION_KEYS) {
+            const chunks = sectionChunks.get(key);
+            if (!chunks) continue;
+            chunks.sort((a, b) => a.chunkIndex - b.chunkIndex);
+            (assembled as Record<string, unknown[]>)[key] = chunks.flatMap(
+              (c) => c.items
+            );
+          }
+          const normalized = normalizeDatabase(assembled);
           this.writeLocalMirror(normalized);
           return normalized;
         }
-      } catch {
-        // fallback to local mirror below if backend is unreachable
+      } catch (err) {
+        if (!isOfflineFirestoreError(err)) {
+          handleFirestoreError(err, OperationType.LIST, path);
+        }
       }
     }
 
@@ -58,15 +159,96 @@ class ServerApiCmmsAdapter implements CmmsStorageAdapter {
       };
       this.writeLocalMirror(payload);
 
-      if (!getAuthToken()) return;
-      try {
-        await authedApiFetch<{ ok?: boolean }>('/api/cmms/state', {
-          method: 'PUT',
-          body: JSON.stringify({ database: payload }),
-        });
-      } catch {
-        // local mirror stays intact if offline
+      const uid = await ensureUserProfileReady();
+      if (!uid) return;
+
+      const knownIds = this.knownChunkIdsByUid.get(uid) ?? new Set<string>();
+      const desiredIds = new Set<string>();
+
+      for (const section of CMMS_SECTION_KEYS) {
+        const rawList = Array.isArray(payload[section]) ? payload[section] : [];
+        const cleanList = rawList.map((item) =>
+          sanitizeFirestoreValue(item as unknown as Record<string, unknown>)
+        );
+
+        const chunks: Array<Array<Record<string, unknown>>> = [];
+        for (let i = 0; i < cleanList.length; i += CHUNK_SIZE) {
+          chunks.push(cleanList.slice(i, i + CHUNK_SIZE));
+        }
+        if (chunks.length === 0) {
+          chunks.push([]);
+        }
+        const totalChunks = chunks.length;
+
+        for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex++) {
+          const chunkId = `${section}__${chunkIndex}`;
+          desiredIds.add(chunkId);
+          const docPath = `users/${uid}/cmmsSections/${chunkId}`;
+          const docRef = doc(db, 'users', uid, 'cmmsSections', chunkId);
+
+          try {
+            if (knownIds.has(chunkId)) {
+              await updateDoc(docRef, {
+                chunkIndex,
+                totalChunks,
+                items: chunks[chunkIndex],
+                updatedAt: serverTimestamp(),
+              });
+            } else {
+              await setDoc(docRef, {
+                id: chunkId,
+                ownerId: uid,
+                section,
+                chunkIndex,
+                totalChunks,
+                items: chunks[chunkIndex],
+                createdAt: serverTimestamp(),
+                updatedAt: serverTimestamp(),
+              });
+              knownIds.add(chunkId);
+            }
+          } catch (err) {
+            if (isOfflineFirestoreError(err)) {
+              return;
+            }
+            const code =
+              typeof err === 'object' && err !== null && 'code' in err
+                ? String((err as { code?: unknown }).code || '')
+                : '';
+            if (code === 'not-found') {
+              await setDoc(docRef, {
+                id: chunkId,
+                ownerId: uid,
+                section,
+                chunkIndex,
+                totalChunks,
+                items: chunks[chunkIndex],
+                createdAt: serverTimestamp(),
+                updatedAt: serverTimestamp(),
+              });
+              knownIds.add(chunkId);
+            } else {
+              handleFirestoreError(err, OperationType.WRITE, docPath);
+            }
+          }
+        }
       }
+
+      for (const existingId of Array.from(knownIds)) {
+        if (!desiredIds.has(existingId)) {
+          const docPath = `users/${uid}/cmmsSections/${existingId}`;
+          try {
+            await deleteDoc(doc(db, 'users', uid, 'cmmsSections', existingId));
+            knownIds.delete(existingId);
+          } catch (err) {
+            if (!isOfflineFirestoreError(err)) {
+              handleFirestoreError(err, OperationType.DELETE, docPath);
+            }
+          }
+        }
+      }
+
+      this.knownChunkIdsByUid.set(uid, knownIds);
     };
 
     const nextInQueue = this.saveQueue.then(runSave, runSave);
@@ -79,39 +261,69 @@ class ServerApiCmmsAdapter implements CmmsStorageAdapter {
 
   async reset(): Promise<CmmsDatabase> {
     const fresh = normalizeDatabase(structuredClone(SEED_DATABASE));
-    this.writeLocalMirror(fresh);
-    if (getAuthToken()) {
-      try {
-        const res = await authedApiFetch<{ database?: Partial<CmmsDatabase> }>(
-          '/api/cmms/reset',
-          { method: 'POST', body: '{}' }
-        );
-        if (res.ok && res.data.database) {
-          const serverFresh = normalizeDatabase(res.data.database);
-          this.writeLocalMirror(serverFresh);
-          return serverFresh;
-        }
-      } catch {
-        // return local fresh seed
-      }
-    }
+    await this.save(fresh);
     return fresh;
   }
 
   subscribeSnapshot(onRemoteChange: (freshDb: CmmsDatabase) => void): () => void {
-    if (typeof window === 'undefined') return () => undefined;
-    const handleFocus = () => {
-      if (!getAuthToken()) return;
-      void this.load()
-        .then((fresh) => {
-          onRemoteChange(fresh);
-        })
-        .catch(() => undefined);
-    };
-    window.addEventListener('focus', handleFocus);
-    return () => {
-      window.removeEventListener('focus', handleFocus);
-    };
+    const uid = auth.currentUser?.uid;
+    if (!uid) return () => undefined;
+
+    const path = `users/${uid}/cmmsSections`;
+    const q = query(
+      collection(db, 'users', uid, 'cmmsSections'),
+      where('ownerId', '==', uid)
+    );
+
+    const unsubscribe = onSnapshot(
+      q,
+      (snapshot) => {
+        if (snapshot.metadata.hasPendingWrites || snapshot.empty) return;
+        const knownIds = new Set<string>();
+        const sectionChunks = new Map<
+          string,
+          Array<{ chunkIndex: number; items: unknown[] }>
+        >();
+
+        snapshot.forEach((docSnap) => {
+          knownIds.add(docSnap.id);
+          const data = docSnap.data() as {
+            section?: string;
+            chunkIndex?: number;
+            items?: unknown[];
+          };
+          if (data?.section && Array.isArray(data.items)) {
+            const list = sectionChunks.get(data.section) ?? [];
+            list.push({
+              chunkIndex: typeof data.chunkIndex === 'number' ? data.chunkIndex : 0,
+              items: data.items,
+            });
+            sectionChunks.set(data.section, list);
+          }
+        });
+
+        this.knownChunkIdsByUid.set(uid, knownIds);
+        const assembled: Partial<CmmsDatabase> = {};
+        for (const key of CMMS_SECTION_KEYS) {
+          const chunks = sectionChunks.get(key);
+          if (!chunks) continue;
+          chunks.sort((a, b) => a.chunkIndex - b.chunkIndex);
+          (assembled as Record<string, unknown[]>)[key] = chunks.flatMap(
+            (c) => c.items
+          );
+        }
+        const normalized = normalizeDatabase(assembled);
+        this.writeLocalMirror(normalized);
+        onRemoteChange(normalized);
+      },
+      (error) => {
+        if (!isOfflineFirestoreError(error)) {
+          handleFirestoreError(error, OperationType.GET, path);
+        }
+      }
+    );
+
+    return unsubscribe;
   }
 
   private readLocalMirror(): Partial<CmmsDatabase> | null {
@@ -278,17 +490,17 @@ function normalizeGoogleSheetLinks(raw: GoogleSheetLink[]): GoogleSheetLink[] {
     });
 }
 
-const serverApiAdapter = new ServerApiCmmsAdapter();
-export const storageAdapter: CmmsStorageAdapter = serverApiAdapter;
+const firestoreCmmsAdapter = new FirestoreCmmsAdapter();
+export const storageAdapter: CmmsStorageAdapter = firestoreCmmsAdapter;
 
 export function notifyCmmsStateChanged(_updatedAt?: string): void {
-  // Handled via server state persistence
+  // Handled via Firestore snapshots
 }
 
 export function subscribeCmmsStateSync(
   onRemoteChange: (freshDb: CmmsDatabase) => void
 ): () => void {
-  return serverApiAdapter.subscribeSnapshot(onRemoteChange);
+  return firestoreCmmsAdapter.subscribeSnapshot(onRemoteChange);
 }
 
 export function loadThemePreference(): 'light' | 'dark' {

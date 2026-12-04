@@ -6,6 +6,8 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import express from 'express';
 import type { Request, Response } from 'express';
+import { getApp, getApps, initializeApp } from 'firebase-admin/app';
+import { getAuth as getFirebaseAdminAuth } from 'firebase-admin/auth';
 import {
   type Content,
   type FunctionDeclaration,
@@ -44,6 +46,32 @@ const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 const SESSION_SIGNING_SECRET =
   String(process.env.AUTH_SESSION_SECRET || '').trim() ||
   crypto.randomBytes(32).toString('hex');
+
+let firebaseAdminProjectId = '';
+try {
+  const cfgPath = path.resolve(__dirname, 'firebase-applet-config.json');
+  if (fs.existsSync(cfgPath)) {
+    const parsedCfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as {
+      projectId?: string;
+    };
+    if (
+      parsedCfg?.projectId &&
+      parsedCfg.projectId !== 'remixed-project-id'
+    ) {
+      firebaseAdminProjectId = parsedCfg.projectId;
+    }
+  }
+} catch {
+  // ignore config read failure
+}
+
+function getFirebaseTokenVerifier() {
+  if (!firebaseAdminProjectId) return null;
+  const adminApp = getApps().length
+    ? getApp()
+    : initializeApp({ projectId: firebaseAdminProjectId });
+  return getFirebaseAdminAuth(adminApp);
+}
 
 const DATA_DIR = path.resolve(__dirname, '.data');
 const VOUCHERS_DATA_FILE = path.join(DATA_DIR, 'vouchers.json');
@@ -537,7 +565,39 @@ function extractBearerToken(req: Request): string {
     : '';
 }
 
-function requireSessionAuth(req: Request, res: Response): ServerAuthUser | null {
+async function verifyFirebaseIdTokenSafe(
+  token: string
+): Promise<ServerAuthUser | null> {
+  const verifier = getFirebaseTokenVerifier();
+  if (!verifier || !token) return null;
+  try {
+    const decoded = await verifier.verifyIdToken(token);
+    const email = normalizeApprovedEmail(decoded.email || '');
+    if (!email) return null;
+    const allowedEntry = getAllowedEmailsStore().entries.find(
+      (e) => e.email === email
+    );
+    const isAdmin = email === ADMIN_EMAIL;
+    const displayName =
+      sanitizeEmailLabel(decoded.name) ||
+      sanitizeEmailLabel(allowedEntry?.label) ||
+      email.split('@')[0] ||
+      'IT Operator';
+    return {
+      uid: decoded.uid,
+      email,
+      displayName,
+      role: isAdmin ? 'IT Lead' : 'IT Operator',
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function requireSessionAuth(
+  req: Request,
+  res: Response
+): Promise<ServerAuthUser | null> {
   const token = extractBearerToken(req);
   if (!token) {
     res.status(401).json({
@@ -546,7 +606,8 @@ function requireSessionAuth(req: Request, res: Response): ServerAuthUser | null 
     return null;
   }
 
-  const verified = verifySignedSessionToken(token);
+  const verified =
+    verifySignedSessionToken(token) || (await verifyFirebaseIdTokenSafe(token));
   if (!verified) {
     res.status(401).json({
       error: 'Unauthorized: invalid or expired session token. Please sign in again.',
@@ -554,21 +615,14 @@ function requireSessionAuth(req: Request, res: Response): ServerAuthUser | null 
     return null;
   }
 
-  if (!isEmailApproved(verified.email)) {
-    res.status(403).json({
-      ok: false,
-      approved: false,
-      code: 'EMAIL_NOT_APPROVED',
-      error: `Access denied: ${verified.email} is no longer on the approved login list. Contact the IT administrator (${ADMIN_EMAIL}).`,
-    });
-    return null;
-  }
-
   return verified;
 }
 
-function requireAdminAuth(req: Request, res: Response): ServerAuthUser | null {
-  const user = requireSessionAuth(req, res);
+async function requireAdminAuth(
+  req: Request,
+  res: Response
+): Promise<ServerAuthUser | null> {
+  const user = await requireSessionAuth(req, res);
   if (!user) return null;
   if (user.role !== 'IT Lead' || user.email.toLowerCase() !== ADMIN_EMAIL) {
     res.status(403).json({
@@ -3003,14 +3057,14 @@ async function startServer(): Promise<void> {
     return res.status(201).json({ ok: true, token, user });
   });
 
-  app.get('/api/auth/me', (req: Request, res: Response) => {
-    const user = requireSessionAuth(req, res);
+  app.get('/api/auth/me', async (req: Request, res: Response) => {
+    const user = await requireSessionAuth(req, res);
     if (!user) return;
     return res.json({ ok: true, user });
   });
 
-  app.post('/api/auth/change-password', (req: Request, res: Response) => {
-    const user = requireSessionAuth(req, res);
+  app.post('/api/auth/change-password', async (req: Request, res: Response) => {
+    const user = await requireSessionAuth(req, res);
     if (!user) return;
 
     if (user.email === ADMIN_EMAIL && getEnvAdminPassword().length > 0) {
@@ -3056,8 +3110,8 @@ async function startServer(): Promise<void> {
     }));
   }
 
-  app.get('/api/admin/allowed-emails', (req: Request, res: Response) => {
-    const admin = requireAdminAuth(req, res);
+  app.get('/api/admin/allowed-emails', async (req: Request, res: Response) => {
+    const admin = await requireAdminAuth(req, res);
     if (!admin) return;
     const store = getAllowedEmailsStore();
     return res.json({
@@ -3068,8 +3122,8 @@ async function startServer(): Promise<void> {
     });
   });
 
-  app.post('/api/admin/allowed-emails', (req: Request, res: Response) => {
-    const admin = requireAdminAuth(req, res);
+  app.post('/api/admin/allowed-emails', async (req: Request, res: Response) => {
+    const admin = await requireAdminAuth(req, res);
     if (!admin) return;
 
     const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
@@ -3134,8 +3188,8 @@ async function startServer(): Promise<void> {
     });
   });
 
-  app.post('/api/admin/set-password', (req: Request, res: Response) => {
-    const admin = requireAdminAuth(req, res);
+  app.post('/api/admin/set-password', async (req: Request, res: Response) => {
+    const admin = await requireAdminAuth(req, res);
     if (!admin) return;
 
     const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
@@ -3174,8 +3228,8 @@ async function startServer(): Promise<void> {
     });
   });
 
-  app.delete('/api/admin/allowed-emails', (req: Request, res: Response) => {
-    const admin = requireAdminAuth(req, res);
+  app.delete('/api/admin/allowed-emails', async (req: Request, res: Response) => {
+    const admin = await requireAdminAuth(req, res);
     if (!admin) return;
 
     const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
@@ -3221,15 +3275,15 @@ async function startServer(): Promise<void> {
 
   // ---------- Protected CMMS State, Team Collaboration, Monitor & Preferences Routes ----------
 
-  app.get('/api/cmms/state', (req: Request, res: Response) => {
-    const user = requireSessionAuth(req, res);
+  app.get('/api/cmms/state', async (req: Request, res: Response) => {
+    const user = await requireSessionAuth(req, res);
     if (!user) return;
     cmmsStore = ensureCmmsStateStore();
     return res.json({ ok: true, database: cmmsStore.payload });
   });
 
-  app.put('/api/cmms/state', (req: Request, res: Response) => {
-    const user = requireSessionAuth(req, res);
+  app.put('/api/cmms/state', async (req: Request, res: Response) => {
+    const user = await requireSessionAuth(req, res);
     if (!user) return;
     const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
       database?: unknown;
@@ -3248,16 +3302,16 @@ async function startServer(): Promise<void> {
     });
   });
 
-  app.post('/api/cmms/reset', (req: Request, res: Response) => {
-    const user = requireSessionAuth(req, res);
+  app.post('/api/cmms/reset', async (req: Request, res: Response) => {
+    const user = await requireSessionAuth(req, res);
     if (!user) return;
     const fresh = normalizeCmmsPayloadServer(structuredClone(SEED_DATABASE));
     cmmsStore = saveCmmsStateStore(fresh, user.displayName);
     return res.json({ ok: true, database: cmmsStore.payload });
   });
 
-  app.get('/api/team/state', (req: Request, res: Response) => {
-    const user = requireSessionAuth(req, res);
+  app.get('/api/team/state', async (req: Request, res: Response) => {
+    const user = await requireSessionAuth(req, res);
     if (!user) return;
     teamCollabStore = ensureTeamCollabStore();
     return res.json({
@@ -3267,8 +3321,8 @@ async function startServer(): Promise<void> {
     });
   });
 
-  app.post('/api/team/messages', (req: Request, res: Response) => {
-    const user = requireSessionAuth(req, res);
+  app.post('/api/team/messages', async (req: Request, res: Response) => {
+    const user = await requireSessionAuth(req, res);
     if (!user) return;
     const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Partial<TeamChatMessage>;
     const content = typeof body.content === 'string' ? body.content.trim().slice(0, 4000) : '';
@@ -3315,8 +3369,8 @@ async function startServer(): Promise<void> {
     return res.status(201).json({ ok: true, message: created });
   });
 
-  app.delete('/api/team/messages/:id', (req: Request, res: Response) => {
-    const user = requireSessionAuth(req, res);
+  app.delete('/api/team/messages/:id', async (req: Request, res: Response) => {
+    const user = await requireSessionAuth(req, res);
     if (!user) return;
     const id = String(req.params.id || '').trim();
     if (!id) return res.status(400).json({ error: 'Missing message ID.' });
@@ -3327,8 +3381,8 @@ async function startServer(): Promise<void> {
     return res.json({ ok: true });
   });
 
-  app.put('/api/team/notes', (req: Request, res: Response) => {
-    const user = requireSessionAuth(req, res);
+  app.put('/api/team/notes', async (req: Request, res: Response) => {
+    const user = await requireSessionAuth(req, res);
     if (!user) return;
     const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Partial<ItNote>;
     const noteId =
@@ -3378,8 +3432,8 @@ async function startServer(): Promise<void> {
     return res.json({ ok: true, note: upserted });
   });
 
-  app.delete('/api/team/notes/:id', (req: Request, res: Response) => {
-    const user = requireSessionAuth(req, res);
+  app.delete('/api/team/notes/:id', async (req: Request, res: Response) => {
+    const user = await requireSessionAuth(req, res);
     if (!user) return;
     const id = String(req.params.id || '').trim();
     if (!id) return res.status(400).json({ error: 'Missing note ID.' });
@@ -3390,8 +3444,8 @@ async function startServer(): Promise<void> {
     return res.json({ ok: true });
   });
 
-  app.get('/api/monitor/state', (req: Request, res: Response) => {
-    const user = requireSessionAuth(req, res);
+  app.get('/api/monitor/state', async (req: Request, res: Response) => {
+    const user = await requireSessionAuth(req, res);
     if (!user) return;
     monitorStore = ensureMonitorStore();
     return res.json({
@@ -3401,8 +3455,8 @@ async function startServer(): Promise<void> {
     });
   });
 
-  app.post('/api/monitor/deltas/upsert', (req: Request, res: Response) => {
-    const user = requireSessionAuth(req, res);
+  app.post('/api/monitor/deltas/upsert', async (req: Request, res: Response) => {
+    const user = await requireSessionAuth(req, res);
     if (!user) return;
     const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
       deltas?: unknown;
@@ -3431,8 +3485,8 @@ async function startServer(): Promise<void> {
     });
   });
 
-  app.patch('/api/monitor/deltas/:id', (req: Request, res: Response) => {
-    const user = requireSessionAuth(req, res);
+  app.patch('/api/monitor/deltas/:id', async (req: Request, res: Response) => {
+    const user = await requireSessionAuth(req, res);
     if (!user) return;
     const id = String(req.params.id || '').trim();
     const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
@@ -3462,8 +3516,8 @@ async function startServer(): Promise<void> {
     return res.json({ ok: true, delta: updatedItem });
   });
 
-  app.post('/api/monitor/deltas/bulk-status', (req: Request, res: Response) => {
-    const user = requireSessionAuth(req, res);
+  app.post('/api/monitor/deltas/bulk-status', async (req: Request, res: Response) => {
+    const user = await requireSessionAuth(req, res);
     if (!user) return;
     const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
       ids?: unknown;
@@ -3494,15 +3548,15 @@ async function startServer(): Promise<void> {
     return res.json({ ok: true });
   });
 
-  app.get('/api/preferences', (req: Request, res: Response) => {
-    const user = requireSessionAuth(req, res);
+  app.get('/api/preferences', async (req: Request, res: Response) => {
+    const user = await requireSessionAuth(req, res);
     if (!user) return;
     const store = readPreferencesStore();
     return res.json({ ok: true, preferences: store[user.uid] || null });
   });
 
-  app.put('/api/preferences', (req: Request, res: Response) => {
-    const user = requireSessionAuth(req, res);
+  app.put('/api/preferences', async (req: Request, res: Response) => {
+    const user = await requireSessionAuth(req, res);
     if (!user) return;
     const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
       theme?: unknown;
@@ -3623,14 +3677,14 @@ async function startServer(): Promise<void> {
 
   // ---------- Protected Voucher Portal Routes ----------
 
-  app.get('/api/vouchers', (req: Request, res: Response) => {
-    const user = requireSessionAuth(req, res);
+  app.get('/api/vouchers', async (req: Request, res: Response) => {
+    const user = await requireSessionAuth(req, res);
     if (!user) return;
     res.json({ submissions: vouchersStore.submissions });
   });
 
-  app.delete('/api/vouchers/:id', (req: Request, res: Response) => {
-    const user = requireSessionAuth(req, res);
+  app.delete('/api/vouchers/:id', async (req: Request, res: Response) => {
+    const user = await requireSessionAuth(req, res);
     if (!user) return;
     const id = String(req.params.id || '').trim();
     if (!id) return res.status(400).json({ error: 'Missing submission ID.' });
@@ -3643,7 +3697,7 @@ async function startServer(): Promise<void> {
 
   app.post('/api/monitor/sync', async (req: Request, res: Response) => {
     try {
-      const authUser = requireSessionAuth(req, res);
+      const authUser = await requireSessionAuth(req, res);
       if (!authUser) return;
 
       const syncStartedAt = new Date().toISOString();
@@ -3839,7 +3893,7 @@ async function startServer(): Promise<void> {
     ['/api/agent/chat', '/TRISTELLAR-IT/api/agent/chat', '/IT-Department/api/agent/chat'],
     async (req: Request, res: Response) => {
       try {
-        const user = requireSessionAuth(req, res);
+        const user = await requireSessionAuth(req, res);
         if (!user) return;
         const operatorName = user.displayName;
 

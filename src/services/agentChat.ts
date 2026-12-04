@@ -9,7 +9,7 @@ import type {
   MonitorState,
 } from '../types/cmms';
 import { getApiCandidateUrls } from './apiOrigin';
-import { getAuthToken } from './auth';
+import { getFreshAuthToken } from './auth';
 import {
   runAgentSelfRepair,
   type SelfRepairResult,
@@ -199,7 +199,7 @@ export async function sendAgentChatMessage(params: {
   compactHistoryLimit?: number;
   model?: string;
 }): Promise<AgentChatResponse> {
-  const accessToken = getAuthToken();
+  const accessToken = await getFreshAuthToken();
   if (!accessToken) {
     throw new Error('Sign in with your email and password to chat with agents.');
   }

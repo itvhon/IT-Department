@@ -26,7 +26,7 @@ service cloud.firestore {
     }
 
     function isOwner(userId) {
-      return isVerifiedUser() && request.auth.uid == userId;
+      return isSignedIn() && request.auth.uid == userId;
     }
 
     function isBootstrappedAdmin() {
@@ -356,16 +356,16 @@ service cloud.firestore {
     // ---------- Users Collection (PII Isolated) ----------
     match /users/{userId} {
       allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
-      allow list: if isVerifiedUser() && (existing().uid == request.auth.uid || isBootstrappedAdmin());
+      allow list: if isSignedIn() && (existing().uid == request.auth.uid || isBootstrappedAdmin());
 
-      allow create: if isVerifiedUser()
+      allow create: if isSignedIn()
         && isValidId(userId)
         && isOwner(userId)
         && isValidUserProfile(incoming(), userId)
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
 
-      allow update: if isVerifiedUser()
+      allow update: if isSignedIn()
         && isValidId(userId)
         && isValidUserProfile(incoming(), userId)
         && incoming().uid == existing().uid
@@ -395,10 +395,10 @@ service cloud.firestore {
           && (isOwner(userId) || isAdmin())
           && isParentUserPresent(userId);
 
-        allow list: if isVerifiedUser()
+        allow list: if isSignedIn()
           && (existing().ownerId == request.auth.uid || isBootstrappedAdmin());
 
-        allow create: if isVerifiedUser()
+        allow create: if isSignedIn()
           && isValidId(userId)
           && isValidId(sectionId)
           && isValidCmmsSectionChunk(incoming(), sectionId, userId)
@@ -407,7 +407,7 @@ service cloud.firestore {
           && incoming().updatedAt == request.time
           && isParentUserPresent(userId);
 
-        allow update: if isVerifiedUser()
+        allow update: if isSignedIn()
           && isValidId(userId)
           && isValidId(sectionId)
           && isValidCmmsSectionChunk(incoming(), sectionId, userId)
@@ -431,7 +431,7 @@ service cloud.firestore {
             )
           );
 
-        allow delete: if isVerifiedUser()
+        allow delete: if isSignedIn()
           && isValidId(userId)
           && isValidId(sectionId)
           && (isOwner(userId) || isAdmin())
@@ -445,10 +445,10 @@ service cloud.firestore {
           && (isOwner(userId) || isAdmin())
           && isParentUserPresent(userId);
 
-        allow list: if isVerifiedUser()
+        allow list: if isSignedIn()
           && (existing().ownerId == request.auth.uid || isBootstrappedAdmin());
 
-        allow create: if isVerifiedUser()
+        allow create: if isSignedIn()
           && isValidId(userId)
           && isValidId(noteId)
           && isValidItNote(incoming(), noteId, userId)
@@ -457,7 +457,7 @@ service cloud.firestore {
           && incoming().updatedAt == request.time
           && isParentUserPresent(userId);
 
-        allow update: if isVerifiedUser()
+        allow update: if isSignedIn()
           && isValidId(userId)
           && isValidId(noteId)
           && isValidItNote(incoming(), noteId, userId)
@@ -485,7 +485,7 @@ service cloud.firestore {
             )
           );
 
-        allow delete: if isVerifiedUser()
+        allow delete: if isSignedIn()
           && isValidId(userId)
           && isValidId(noteId)
           && (isOwner(userId) || isAdmin())
@@ -499,10 +499,10 @@ service cloud.firestore {
           && (isOwner(userId) || isAdmin())
           && isParentUserPresent(userId);
 
-        allow list: if isVerifiedUser()
+        allow list: if isSignedIn()
           && (existing().ownerId == request.auth.uid || isBootstrappedAdmin());
 
-        allow create: if isVerifiedUser()
+        allow create: if isSignedIn()
           && isValidId(userId)
           && isValidId(messageId)
           && isValidTeamChatMessage(incoming(), messageId, userId)
@@ -511,7 +511,7 @@ service cloud.firestore {
           && incoming().updatedAt == request.time
           && isParentUserPresent(userId);
 
-        allow update: if isVerifiedUser()
+        allow update: if isSignedIn()
           && isValidId(userId)
           && isValidId(messageId)
           && isValidTeamChatMessage(incoming(), messageId, userId)
@@ -534,7 +534,7 @@ service cloud.firestore {
             )
           );
 
-        allow delete: if isVerifiedUser()
+        allow delete: if isSignedIn()
           && isValidId(userId)
           && isValidId(messageId)
           && (isOwner(userId) || isAdmin())
@@ -548,10 +548,10 @@ service cloud.firestore {
           && (isOwner(userId) || isAdmin())
           && isParentUserPresent(userId);
 
-        allow list: if isVerifiedUser()
+        allow list: if isSignedIn()
           && (existing().ownerId == request.auth.uid || isBootstrappedAdmin());
 
-        allow create: if isVerifiedUser()
+        allow create: if isSignedIn()
           && isValidId(userId)
           && isValidId(deltaId)
           && isValidCmmsDelta(incoming(), deltaId, userId)
@@ -560,7 +560,7 @@ service cloud.firestore {
           && incoming().updatedAt == request.time
           && isParentUserPresent(userId);
 
-        allow update: if isVerifiedUser()
+        allow update: if isSignedIn()
           && isValidId(userId)
           && isValidId(deltaId)
           && isValidCmmsDelta(incoming(), deltaId, userId)
@@ -594,7 +594,7 @@ service cloud.firestore {
             )
           );
 
-        allow delete: if isVerifiedUser()
+        allow delete: if isSignedIn()
           && isValidId(userId)
           && isValidId(deltaId)
           && (isOwner(userId) || isAdmin())
@@ -608,10 +608,10 @@ service cloud.firestore {
           && (isOwner(userId) || isAdmin())
           && isParentUserPresent(userId);
 
-        allow list: if isVerifiedUser()
+        allow list: if isSignedIn()
           && (existing().ownerId == request.auth.uid || isBootstrappedAdmin());
 
-        allow create: if isVerifiedUser()
+        allow create: if isSignedIn()
           && isValidId(userId)
           && isValidId(stateId)
           && isValidMonitorState(incoming(), stateId, userId)
@@ -620,7 +620,7 @@ service cloud.firestore {
           && incoming().updatedAt == request.time
           && isParentUserPresent(userId);
 
-        allow update: if isVerifiedUser()
+        allow update: if isSignedIn()
           && isValidId(userId)
           && isValidId(stateId)
           && isValidMonitorState(incoming(), stateId, userId)
@@ -644,7 +644,7 @@ service cloud.firestore {
             )
           );
 
-        allow delete: if isVerifiedUser()
+        allow delete: if isSignedIn()
           && isValidId(userId)
           && isValidId(stateId)
           && (isOwner(userId) || isAdmin())
@@ -658,10 +658,10 @@ service cloud.firestore {
           && (isOwner(userId) || isAdmin())
           && isParentUserPresent(userId);
 
-        allow list: if isVerifiedUser()
+        allow list: if isSignedIn()
           && (existing().ownerId == request.auth.uid || isBootstrappedAdmin());
 
-        allow create: if isVerifiedUser()
+        allow create: if isSignedIn()
           && isValidId(userId)
           && isValidId(prefId)
           && isValidUserPreference(incoming(), prefId, userId)
@@ -670,7 +670,7 @@ service cloud.firestore {
           && incoming().updatedAt == request.time
           && isParentUserPresent(userId);
 
-        allow update: if isVerifiedUser()
+        allow update: if isSignedIn()
           && isValidId(userId)
           && isValidId(prefId)
           && isValidUserPreference(incoming(), prefId, userId)
@@ -692,7 +692,7 @@ service cloud.firestore {
             )
           );
 
-        allow delete: if isVerifiedUser()
+        allow delete: if isSignedIn()
           && isValidId(userId)
           && isValidId(prefId)
           && (isOwner(userId) || isAdmin())
