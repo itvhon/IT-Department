@@ -109,8 +109,8 @@ import {
   fetchMonitorState,
   fetchRecentDeltas,
   mergeCmmsDeltaLists,
-  saveDeltasToFirestore,
-  saveMonitorStateToFirestore,
+  saveDeltasToServer,
+  saveMonitorStateToServer,
   subscribeCmmsDeltas,
   subscribeMonitorState,
   triggerMonitorSync,
@@ -334,11 +334,11 @@ export default function App() {
         }
         if (mutations.updatedDeltas && mutations.updatedDeltas.length > 0) {
           setCmmsDeltas((prev) => mergeCmmsDeltaLists(prev, mutations.updatedDeltas!));
-          void saveDeltasToFirestore(mutations.updatedDeltas).catch(() => undefined);
+          void saveDeltasToServer(mutations.updatedDeltas).catch(() => undefined);
         }
         if (mutations.updatedMonitorState) {
           setMonitorState(mutations.updatedMonitorState);
-          void saveMonitorStateToFirestore(mutations.updatedMonitorState).catch(() => undefined);
+          void saveMonitorStateToServer(mutations.updatedMonitorState).catch(() => undefined);
         }
       }
     );
@@ -1792,7 +1792,7 @@ export default function App() {
                     onUpdateDeltaStatus={handleUpdateDeltaStatus}
                     onOpenModule={handleNavigate}
                     onDataMutated={() => {
-                      // Agent mutations are applied directly to state and persisted to Firestore via registerAgentLiveContext
+                      // Agent mutations are applied directly to state and persisted via registerAgentLiveContext
                     }}
                     onOpenAllAlerts={() => {
                       setDeltaSyncError(null);
@@ -1842,7 +1842,7 @@ export default function App() {
                   onOpenAgentChat={(agentId) => openAgentChat(agentId)}
                   onUpdateDeltaStatus={handleUpdateDeltaStatus}
                   onDataMutated={() => {
-                    // Agent mutations are applied directly to state and persisted to Firestore via registerAgentLiveContext
+                    // Agent mutations are applied directly to state and persisted via registerAgentLiveContext
                   }}
                 />
               )}
@@ -2171,7 +2171,7 @@ export default function App() {
         operatorName={authUser.displayName}
         onOpenModule={(mod, sub) => handleNavigate(mod, sub)}
         onDataMutated={() => {
-          // Agent mutations are applied directly to state and persisted to Firestore via registerAgentLiveContext
+          // Agent mutations are applied directly to state and persisted via registerAgentLiveContext
         }}
       />
 

@@ -6,8 +6,6 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import express from 'express';
 import type { Request, Response } from 'express';
-import { getApps, initializeApp } from 'firebase-admin/app';
-import { getAuth } from 'firebase-admin/auth';
 import {
   type Content,
   type FunctionDeclaration,
@@ -42,10 +40,19 @@ const __dirname = path.dirname(__filename);
 
 const MONITOR_STATE_ID = 'cmms_default';
 const ADMIN_EMAIL = 'aspalacios.ttc@gmail.com';
+const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+const SESSION_SIGNING_SECRET =
+  String(process.env.AUTH_SESSION_SECRET || '').trim() ||
+  crypto.randomBytes(32).toString('hex');
 
 const DATA_DIR = path.resolve(__dirname, '.data');
 const VOUCHERS_DATA_FILE = path.join(DATA_DIR, 'vouchers.json');
 const ALLOWED_EMAILS_FILE = path.join(DATA_DIR, 'allowed-emails.json');
+const AUTH_USERS_FILE = path.join(DATA_DIR, 'auth-users.json');
+const CMMS_STATE_FILE = path.join(DATA_DIR, 'cmms-state.json');
+const TEAM_COLLAB_FILE = path.join(DATA_DIR, 'team-collab.json');
+const MONITOR_STATE_FILE = path.join(DATA_DIR, 'monitor-state.json');
+const PREFERENCES_FILE = path.join(DATA_DIR, 'preferences.json');
 const MAX_ALLOWED_EMAILS = 250;
 const EMAIL_FORMAT_REGEX =
   /^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+$/i;
@@ -168,7 +175,29 @@ function getAllowedEmailsStore(): AllowedEmailsStore {
     return store;
   }
 
-  const seedEntries: AllowedEmailEntry[] = [];
+  const seedEntries: AllowedEmailEntry[] = [
+    {
+      email: 'vhon@tristellar.com',
+      label: 'Vhon',
+      addedBy: 'System',
+      addedAt: new Date().toISOString(),
+      isAdmin: false,
+    },
+    {
+      email: 'francis@tristellar.com',
+      label: 'Francis',
+      addedBy: 'System',
+      addedAt: new Date().toISOString(),
+      isAdmin: false,
+    },
+    {
+      email: 'mac@tristellar.com',
+      label: 'Mac',
+      addedBy: 'System',
+      addedAt: new Date().toISOString(),
+      isAdmin: false,
+    },
+  ];
   const envSeed = String(process.env.APPROVED_LOGIN_EMAILS || '').trim();
   if (envSeed) {
     for (const part of envSeed.split(',')) {
@@ -216,20 +245,7 @@ function isEmailApproved(email: string): boolean {
   return store.entries.some((entry) => entry.email === normalized);
 }
 
-const firebaseConfigPath = path.resolve(__dirname, 'firebase-applet-config.json');
-const firebaseConfig = readJsonSafe<{ projectId?: string }>(firebaseConfigPath) || {};
-const FIREBASE_PROJECT_ID =
-  typeof firebaseConfig.projectId === 'string' ? firebaseConfig.projectId.trim() : '';
-
-if (
-  FIREBASE_PROJECT_ID &&
-  FIREBASE_PROJECT_ID !== 'remixed-project-id' &&
-  !getApps().length
-) {
-  initializeApp({ projectId: FIREBASE_PROJECT_ID });
-}
-
-// ---------- Firebase Auth Token Verification ----------
+// ---------- Custom Email + Password Auth & Session Tokens ----------
 
 export interface ServerAuthUser {
   uid: string;
@@ -238,12 +254,280 @@ export interface ServerAuthUser {
   role: string;
 }
 
-interface VerifiedFirebaseIdentity {
+interface StoredAuthCredential {
   uid: string;
   email: string;
   displayName: string;
-  emailVerified: boolean;
-  isAdmin: boolean;
+  passwordSalt: string;
+  passwordHash: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+interface AuthUsersStore {
+  users: Record<string, StoredAuthCredential>;
+  updatedAt: string;
+}
+
+interface SignedSessionPayload {
+  uid: string;
+  email: string;
+  displayName: string;
+  role: string;
+  iat: number;
+  exp: number;
+}
+
+function getEnvAdminPassword(): string {
+  return String(process.env.ADMIN_LOGIN_PASSWORD || '');
+}
+
+function makeUidForEmail(email: string): string {
+  const hash = crypto
+    .createHash('sha256')
+    .update(email.toLowerCase())
+    .digest('hex')
+    .slice(0, 20);
+  return `op-${hash}`;
+}
+
+function hashPasswordScrypt(password: string): { salt: string; hash: string } {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
+  return { salt, hash: derived };
+}
+
+function verifyPasswordScrypt(
+  password: string,
+  salt: string,
+  expectedHashHex: string
+): boolean {
+  if (!password || !salt || !expectedHashHex) return false;
+  try {
+    const derived = crypto.scryptSync(password, salt, 64);
+    const expected = Buffer.from(expectedHashHex, 'hex');
+    if (derived.length !== expected.length) return false;
+    return crypto.timingSafeEqual(derived, expected);
+  } catch {
+    return false;
+  }
+}
+
+function verifyConstantTimeSecret(candidate: string, expected: string): boolean {
+  if (!candidate || !expected) return false;
+  const a = crypto.createHash('sha256').update(candidate).digest();
+  const b = crypto.createHash('sha256').update(expected).digest();
+  return crypto.timingSafeEqual(a, b);
+}
+
+let cachedAuthUsersStore: AuthUsersStore | null = null;
+
+function getAuthUsersStore(): AuthUsersStore {
+  if (cachedAuthUsersStore) return cachedAuthUsersStore;
+  const existing = readJsonSafe<Partial<AuthUsersStore>>(AUTH_USERS_FILE);
+  if (existing && existing.users && typeof existing.users === 'object') {
+    const cleanUsers: Record<string, StoredAuthCredential> = {};
+    for (const [k, rec] of Object.entries(existing.users)) {
+      const email = normalizeApprovedEmail(rec?.email || k);
+      if (!email || !rec?.passwordSalt || !rec?.passwordHash) continue;
+      cleanUsers[email] = {
+        uid: typeof rec.uid === 'string' && rec.uid ? rec.uid : makeUidForEmail(email),
+        email,
+        displayName:
+          sanitizeEmailLabel(rec.displayName) || email.split('@')[0] || 'IT Operator',
+        passwordSalt: String(rec.passwordSalt),
+        passwordHash: String(rec.passwordHash),
+        createdAt:
+          typeof rec.createdAt === 'string' ? rec.createdAt : new Date().toISOString(),
+        updatedAt:
+          typeof rec.updatedAt === 'string' ? rec.updatedAt : new Date().toISOString(),
+      };
+    }
+    cachedAuthUsersStore = {
+      users: cleanUsers,
+      updatedAt:
+        typeof existing.updatedAt === 'string'
+          ? existing.updatedAt
+          : new Date().toISOString(),
+    };
+    return cachedAuthUsersStore;
+  }
+
+  const seedTimestamp = new Date().toISOString();
+  const initial: AuthUsersStore = {
+    users: {
+      [ADMIN_EMAIL]: {
+        uid: 'op-admin-aspalacios',
+        email: ADMIN_EMAIL,
+        displayName: 'Primary IT Administrator',
+        passwordSalt: 'c32ba880397389fc3f32c606005d3e33',
+        passwordHash:
+          'e63d3391a23f4c39938c648ae5b4ad9a55ece1b8629bb145f56304c6cfbb08b9ebebce8e6b59b1eae7dd02e8b8ccc58f6ccdfb1b85836eea0589e30bacdb79e1',
+        createdAt: seedTimestamp,
+        updatedAt: seedTimestamp,
+      },
+      'vhon@tristellar.com': {
+        uid: '78382cbf-9f94-4b60-b505-d201f6119430',
+        email: 'vhon@tristellar.com',
+        displayName: 'Vhon',
+        passwordSalt: '2bd993e001611f32025a762c9f5807af',
+        passwordHash:
+          'fb158546b5409add97136f74580db1a7aa8f9a2c4a7f2dac586d96c2e099748ecf24da5a6615abbcd16ec2bd6bad81878b068bab4db1fa2329ec64b9fabae3b3',
+        createdAt: seedTimestamp,
+        updatedAt: seedTimestamp,
+      },
+      'francis@tristellar.com': {
+        uid: '60d9cc04-a86f-48ea-af33-af904a4cc23e',
+        email: 'francis@tristellar.com',
+        displayName: 'Francis',
+        passwordSalt: 'fb1d0e7296b900cc32637916af579e2a',
+        passwordHash:
+          'ca602c257937c2fea0f8823b2de4c3da72545875825c2a7fd55dad887a38aeea4e9d7ae44d8c906644049db6d9dbe5e820a462e768bbb5459c2dc1adafe4c046',
+        createdAt: seedTimestamp,
+        updatedAt: seedTimestamp,
+      },
+      'mac@tristellar.com': {
+        uid: '08e41db7-51a5-43b0-8d4e-63df79c8d3c9',
+        email: 'mac@tristellar.com',
+        displayName: 'Mac',
+        passwordSalt: '15ddf6648da80aecf42ed16f914a4b29',
+        passwordHash:
+          '8cc45bcf6182541acf5c3ab7ee8af5b70b8faa1244ab7b56d50ba598d8820ac7c32538d3f492a15abc76eeb433b0ff703c7be568ac2118478f64eed02563480c',
+        createdAt: seedTimestamp,
+        updatedAt: seedTimestamp,
+      },
+    },
+    updatedAt: seedTimestamp,
+  };
+  try {
+    writeJsonAtomic(AUTH_USERS_FILE, initial, 0o600);
+  } catch (err) {
+    console.error('Failed to initialize auth-users.json:', err);
+  }
+  cachedAuthUsersStore = initial;
+  return initial;
+}
+
+function saveAuthUsersStore(store: AuthUsersStore): AuthUsersStore {
+  const next: AuthUsersStore = {
+    users: store.users,
+    updatedAt: new Date().toISOString(),
+  };
+  writeJsonAtomic(AUTH_USERS_FILE, next, 0o600);
+  cachedAuthUsersStore = next;
+  return next;
+}
+
+function setUserPasswordRecord(
+  email: string,
+  password: string,
+  displayName?: string
+): StoredAuthCredential {
+  const store = getAuthUsersStore();
+  const existing = store.users[email];
+  const allowedEntry = getAllowedEmailsStore().entries.find((e) => e.email === email);
+  const { salt, hash } = hashPasswordScrypt(password);
+  const nowIso = new Date().toISOString();
+  const resolvedName =
+    sanitizeEmailLabel(displayName) ||
+    existing?.displayName ||
+    sanitizeEmailLabel(allowedEntry?.label) ||
+    email.split('@')[0] ||
+    'IT Operator';
+
+  const record: StoredAuthCredential = {
+    uid: existing?.uid || makeUidForEmail(email),
+    email,
+    displayName: resolvedName,
+    passwordSalt: salt,
+    passwordHash: hash,
+    createdAt: existing?.createdAt || nowIso,
+    updatedAt: nowIso,
+  };
+  store.users[email] = record;
+  saveAuthUsersStore(store);
+  return record;
+}
+
+function hasAdminPasswordConfigured(): boolean {
+  if (getEnvAdminPassword().length > 0) return true;
+  const store = getAuthUsersStore();
+  return Boolean(store.users[ADMIN_EMAIL]?.passwordHash);
+}
+
+function validatePasswordInput(raw: unknown): { ok: true; value: string } | { ok: false; error: string } {
+  if (typeof raw !== 'string') {
+    return { ok: false, error: 'Password is required.' };
+  }
+  if (raw.length < 8) {
+    return { ok: false, error: 'Password must be at least 8 characters long.' };
+  }
+  if (raw.length > 128) {
+    return { ok: false, error: 'Password must not exceed 128 characters.' };
+  }
+  return { ok: true, value: raw };
+}
+
+function issueSessionToken(user: ServerAuthUser): string {
+  const now = Date.now();
+  const payload: SignedSessionPayload = {
+    uid: user.uid,
+    email: user.email,
+    displayName: user.displayName,
+    role: user.role,
+    iat: now,
+    exp: now + SESSION_TTL_MS,
+  };
+  const encodedPayload = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', SESSION_SIGNING_SECRET)
+    .update(encodedPayload)
+    .digest('base64url');
+  return `${encodedPayload}.${sig}`;
+}
+
+function verifySignedSessionToken(token: string): ServerAuthUser | null {
+  if (!token || !token.includes('.')) return null;
+  const dotIdx = token.indexOf('.');
+  const encodedPayload = token.slice(0, dotIdx);
+  const providedSig = token.slice(dotIdx + 1);
+  if (!encodedPayload || !providedSig) return null;
+
+  const expectedSig = crypto
+    .createHmac('sha256', SESSION_SIGNING_SECRET)
+    .update(encodedPayload)
+    .digest('base64url');
+
+  const a = Buffer.from(providedSig, 'utf8');
+  const b = Buffer.from(expectedSig, 'utf8');
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+    return null;
+  }
+
+  try {
+    const parsed = JSON.parse(
+      Buffer.from(encodedPayload, 'base64url').toString('utf8')
+    ) as Partial<SignedSessionPayload>;
+    if (
+      typeof parsed.email !== 'string' ||
+      typeof parsed.uid !== 'string' ||
+      typeof parsed.exp !== 'number' ||
+      Date.now() > parsed.exp
+    ) {
+      return null;
+    }
+    const email = normalizeApprovedEmail(parsed.email);
+    if (!email) return null;
+    const isAdmin = email === ADMIN_EMAIL;
+    return {
+      uid: parsed.uid,
+      email,
+      displayName: sanitizeEmailLabel(parsed.displayName) || email.split('@')[0] || 'IT Operator',
+      role: isAdmin ? 'IT Lead' : 'IT Operator',
+    };
+  } catch {
+    return null;
+  }
 }
 
 function extractBearerToken(req: Request): string {
@@ -253,95 +537,42 @@ function extractBearerToken(req: Request): string {
     : '';
 }
 
-async function verifyFirebaseToken(
-  req: Request,
-  res: Response
-): Promise<VerifiedFirebaseIdentity | null> {
+function requireSessionAuth(req: Request, res: Response): ServerAuthUser | null {
   const token = extractBearerToken(req);
   if (!token) {
     res.status(401).json({
-      error: 'Unauthorized: Firebase ID token required.',
+      error: 'Unauthorized: operator session token required. Please sign in.',
     });
     return null;
   }
 
-  if (
-    !FIREBASE_PROJECT_ID ||
-    FIREBASE_PROJECT_ID === 'remixed-project-id' ||
-    !getApps().length
-  ) {
-    res.status(503).json({
-      error: 'Firebase project configuration is not initialized on the server.',
-    });
-    return null;
-  }
-
-  try {
-    const decoded = await getAuth().verifyIdToken(token);
-    const email = normalizeApprovedEmail(decoded.email || '');
-    const emailVerified = decoded.email_verified === true;
-    if (!email || !emailVerified) {
-      res.status(403).json({
-        ok: false,
-        approved: false,
-        code: 'EMAIL_NOT_VERIFIED',
-        error: 'Access denied: a verified Google email address is required.',
-      });
-      return null;
-    }
-
-    const fallbackName = email.split('@')[0] || 'IT Operator';
-    const displayName = String(decoded.name || fallbackName).trim().slice(0, 80);
-    const isAdmin = email === ADMIN_EMAIL && emailVerified;
-    return {
-      uid: decoded.uid,
-      email,
-      displayName,
-      emailVerified,
-      isAdmin,
-    };
-  } catch {
+  const verified = verifySignedSessionToken(token);
+  if (!verified) {
     res.status(401).json({
-      error: 'Unauthorized: invalid or expired Firebase ID token.',
+      error: 'Unauthorized: invalid or expired session token. Please sign in again.',
     });
     return null;
   }
-}
-
-async function requireFirebaseAuth(
-  req: Request,
-  res: Response
-): Promise<ServerAuthUser | null> {
-  const verified = await verifyFirebaseToken(req, res);
-  if (!verified) return null;
 
   if (!isEmailApproved(verified.email)) {
     res.status(403).json({
       ok: false,
       approved: false,
       code: 'EMAIL_NOT_APPROVED',
-      error: `Access denied: ${verified.email} is not on the approved login list. Contact the IT administrator (${ADMIN_EMAIL}).`,
+      error: `Access denied: ${verified.email} is no longer on the approved login list. Contact the IT administrator (${ADMIN_EMAIL}).`,
     });
     return null;
   }
 
-  return {
-    uid: verified.uid,
-    email: verified.email,
-    displayName: verified.displayName,
-    role: verified.isAdmin ? 'IT Lead' : 'IT Operator',
-  };
+  return verified;
 }
 
-async function requireAdminAuth(
-  req: Request,
-  res: Response
-): Promise<ServerAuthUser | null> {
-  const user = await requireFirebaseAuth(req, res);
+function requireAdminAuth(req: Request, res: Response): ServerAuthUser | null {
+  const user = requireSessionAuth(req, res);
   if (!user) return null;
   if (user.role !== 'IT Lead' || user.email.toLowerCase() !== ADMIN_EMAIL) {
     res.status(403).json({
-      error: 'Administrator access required to manage approved login emails.',
+      error: 'Administrator access required to manage approved login accounts.',
     });
     return null;
   }
@@ -443,11 +674,97 @@ function normalizeCmmsPayloadServer(partial: Partial<CmmsDatabase>): CmmsDatabas
   };
 }
 
-// Request-scoped CMMS and monitor store structures (persistence handled in Firestore)
+function ensureCmmsStateStore(): CmmsStateStore {
+  const existing = readJsonSafe<Partial<CmmsStateStore>>(CMMS_STATE_FILE);
+  if (existing && existing.payload && typeof existing.payload === 'object') {
+    return {
+      version: typeof existing.version === 'number' ? existing.version : 1,
+      updatedAt:
+        typeof existing.updatedAt === 'string' && existing.updatedAt
+          ? existing.updatedAt
+          : new Date().toISOString(),
+      updatedBy:
+        typeof existing.updatedBy === 'string' && existing.updatedBy
+          ? existing.updatedBy
+          : 'System',
+      payload: normalizeCmmsPayloadServer(existing.payload),
+    };
+  }
+  const initialPayload = normalizeCmmsPayloadServer(structuredClone(SEED_DATABASE));
+  const initial: CmmsStateStore = {
+    version: 1,
+    updatedAt: initialPayload.updatedAt,
+    updatedBy: 'Seed',
+    payload: initialPayload,
+  };
+  try {
+    writeJsonAtomic(CMMS_STATE_FILE, initial, 0o600);
+  } catch (err) {
+    console.error('Failed to initialize cmms-state.json:', err);
+  }
+  return initial;
+}
+
+function saveCmmsStateStore(
+  payload: CmmsDatabase,
+  updatedBy: string
+): CmmsStateStore {
+  const normalized = normalizeCmmsPayloadServer(payload);
+  const store: CmmsStateStore = {
+    version: 1,
+    updatedAt: normalized.updatedAt || new Date().toISOString(),
+    updatedBy: sanitizeEmailLabel(updatedBy) || 'IT Operator',
+    payload: normalized,
+  };
+  writeJsonAtomic(CMMS_STATE_FILE, store, 0o600);
+  return store;
+}
 
 interface MonitorStore {
   monitorState: MonitorState;
   deltas: CmmsDelta[];
+}
+
+function ensureMonitorStore(): MonitorStore {
+  const existing = readJsonSafe<Partial<MonitorStore>>(MONITOR_STATE_FILE);
+  if (existing && existing.monitorState && Array.isArray(existing.deltas)) {
+    return {
+      monitorState: existing.monitorState,
+      deltas: existing.deltas.slice(0, 400),
+    };
+  }
+  const nowIso = new Date().toISOString();
+  const initial: MonitorStore = {
+    monitorState: {
+      id: MONITOR_STATE_ID,
+      lastCheckedAt: nowIso,
+      lastSyncStatus: 'ok',
+      lastDeltaCount: 0,
+      updatedAt: nowIso,
+    },
+    deltas: [],
+  };
+  try {
+    writeJsonAtomic(MONITOR_STATE_FILE, initial, 0o600);
+  } catch (err) {
+    console.error('Failed to initialize monitor-state.json:', err);
+  }
+  return initial;
+}
+
+function saveMonitorStore(store: MonitorStore): MonitorStore {
+  const next: MonitorStore = {
+    monitorState: store.monitorState,
+    deltas: store.deltas
+      .slice()
+      .sort(
+        (a, b) =>
+          new Date(b.detectedAt).getTime() - new Date(a.detectedAt).getTime()
+      )
+      .slice(0, 400),
+  };
+  writeJsonAtomic(MONITOR_STATE_FILE, next, 0o600);
+  return next;
 }
 
 // ---------- Wi-Fi Voucher Submissions Store ----------
@@ -503,6 +820,172 @@ const VALID_NOTE_CATEGORIES = new Set<NoteCategory>([
   'Maintenance',
   'Config',
 ]);
+
+const SEED_TEAM_NOTES: ItNote[] = [
+  {
+    id: 'note-seed-001',
+    title: 'Q4 Shift Handover — Conchu & Amaya Priority Items',
+    content:
+      '1. Conchu Dispatch Laser Printer (00542-01): Fuser bushing noise reported during heavy waybill printing.\n2. Amaya Sales MFC-L3750CDW (00571-02): Marked DOWN awaiting DR263CL drum kit.\n3. Conchu CCTV D4 (192.168.110.14): Monitor PoE stability after RJ45 boot replacement.',
+    category: 'Handover',
+    branchLocation: 'Conchu',
+    assetCode: '00542-01',
+    author: 'Mac',
+    pinned: true,
+    createdAt: '2026-11-15T08:05:00.000Z',
+    updatedAt: '2026-11-15T08:05:00.000Z',
+  },
+  {
+    id: 'note-seed-002',
+    title: 'BIS Main Tanza Server — AnyDesk & SQL Maintenance Runbook',
+    content:
+      'AnyDesk ID: 412889501. Before rebooting ML350 Gen10, confirm Accounting & Dispatch users are logged out of BIS ERP, check APC Smart-UPS 3000 battery capacity (>90%), and verify RAID-10 status in HPE Smart Storage Administrator.',
+    category: 'Runbook',
+    branchLocation: 'Main',
+    assetCode: '00510-01',
+    author: 'Mac',
+    pinned: true,
+    createdAt: '2026-11-14T16:20:00.000Z',
+    updatedAt: '2026-11-14T16:20:00.000Z',
+  },
+  {
+    id: 'note-seed-003',
+    title: 'Bacoor NVR Rack UPS Battery Replacement Spec',
+    content:
+      'Decommissioned APC Back-UPS Pro 1500VA (00604-05) requires 2x 12V 9Ah SLA batteries (F2 terminals) for spare refurbishment. Coordinate turnover pickup with Main Warehouse.',
+    category: 'Incident',
+    branchLocation: 'Bacoor',
+    assetCode: '00604-05',
+    author: 'Vhon',
+    pinned: false,
+    createdAt: '2026-11-13T11:45:00.000Z',
+    updatedAt: '2026-11-13T11:45:00.000Z',
+  },
+  {
+    id: 'note-seed-004',
+    title: 'Conchu CCTV Subnet Reservation Map',
+    content:
+      'Conchu NVR cameras use static 192.168.110.11 - 192.168.110.20 outside DHCP pool (.50-.200). PoE ports 1-8 on UniFi Switch 24 PoE (00519-04) are labeled D1-D8.',
+    category: 'Config',
+    branchLocation: 'Conchu',
+    assetCode: '00519-04',
+    author: 'Francis',
+    pinned: false,
+    createdAt: '2026-11-12T14:00:00.000Z',
+    updatedAt: '2026-11-12T14:00:00.000Z',
+  },
+];
+
+const SEED_TEAM_MESSAGES: TeamChatMessage[] = [
+  {
+    id: 'msg-seed-001',
+    channel: 'general-it',
+    sender: 'Mac',
+    senderRole: 'IT Lead',
+    content:
+      'Morning team — Q4 BIS Main Tanza Server backup restore drill passed. Remember to log actual dates in Preventive Maint. once branch PM sheets are signed.',
+    assetCode: '00510-01',
+    branchLocation: 'Main',
+    createdAt: '2026-11-15T08:15:00.000Z',
+  },
+  {
+    id: 'msg-seed-002',
+    channel: 'branch-support',
+    sender: 'Francis',
+    senderRole: 'IT Support',
+    content:
+      'Heading to Conchu Dispatch Bay 1 for HP M404dn fuser bushing inspection. AnyDesk relay on Conchu server is verified online.',
+    assetCode: '00542-01',
+    branchLocation: 'Conchu',
+    createdAt: '2026-11-15T08:42:00.000Z',
+  },
+  {
+    id: 'msg-seed-003',
+    channel: 'maintenance-ops',
+    sender: 'Vhon',
+    senderRole: 'IT Support',
+    content:
+      'Conchu Core PoE Switch 24-Port cleaned and verified at 58W load. Camera D4 PoE boot reseated, monitoring packet loss.',
+    assetCode: '00519-04',
+    branchLocation: 'Conchu',
+    createdAt: '2026-11-15T09:10:00.000Z',
+  },
+  {
+    id: 'msg-seed-004',
+    channel: 'parts-procurement',
+    sender: 'Mac',
+    senderRole: 'IT Lead',
+    content:
+      'Follow up with Jack on urgent 500GB NVMe SSDs and 12V 9Ah UPS batteries — Bacoor NVR UPS already retired.',
+    assetCode: '00604-05',
+    branchLocation: 'Bacoor',
+    createdAt: '2026-11-15T09:28:00.000Z',
+  },
+];
+
+function ensureTeamCollabStore(): TeamCollabStore {
+  const existing = readJsonSafe<Partial<TeamCollabStore>>(TEAM_COLLAB_FILE);
+  if (
+    existing &&
+    Array.isArray(existing.messages) &&
+    Array.isArray(existing.notes)
+  ) {
+    return {
+      version: typeof existing.version === 'number' ? existing.version : 1,
+      messages: existing.messages.slice(-400),
+      notes: existing.notes,
+    };
+  }
+  const initial: TeamCollabStore = {
+    version: 1,
+    messages: structuredClone(SEED_TEAM_MESSAGES),
+    notes: structuredClone(SEED_TEAM_NOTES),
+  };
+  try {
+    writeJsonAtomic(TEAM_COLLAB_FILE, initial, 0o600);
+  } catch (err) {
+    console.error('Failed to initialize team-collab.json:', err);
+  }
+  return initial;
+}
+
+function saveTeamCollabStore(store: TeamCollabStore): TeamCollabStore {
+  const next: TeamCollabStore = {
+    version: 1,
+    messages: store.messages
+      .slice()
+      .sort(
+        (a, b) =>
+          new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime()
+      )
+      .slice(-400),
+    notes: store.notes.slice().sort((a, b) => {
+      if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+      return new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime();
+    }),
+  };
+  writeJsonAtomic(TEAM_COLLAB_FILE, next, 0o600);
+  return next;
+}
+
+interface WorkspacePreferencesRecord {
+  theme?: 'light' | 'dark';
+  officeLayout?: Record<string, { x: number; z: number }>;
+  updatedAt?: string;
+}
+
+function readPreferencesStore(): Record<string, WorkspacePreferencesRecord> {
+  const existing = readJsonSafe<Record<string, WorkspacePreferencesRecord>>(
+    PREFERENCES_FILE
+  );
+  return existing && typeof existing === 'object' ? existing : {};
+}
+
+function savePreferencesStore(
+  store: Record<string, WorkspacePreferencesRecord>
+): void {
+  writeJsonAtomic(PREFERENCES_FILE, store, 0o600);
+}
 
 function makeId(prefix: string): string {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
@@ -2271,6 +2754,10 @@ function isAllowedCorsOrigin(originHeader: string, reqHost: string): boolean {
 async function startServer(): Promise<void> {
   const vouchersStore = ensureVouchersStore();
   getAllowedEmailsStore();
+  getAuthUsersStore();
+  let cmmsStore = ensureCmmsStateStore();
+  let teamCollabStore = ensureTeamCollabStore();
+  let monitorStore = ensureMonitorStore();
 
   const app = express();
   app.use(express.json({ limit: '15mb' }));
@@ -2280,6 +2767,11 @@ async function startServer(): Promise<void> {
       req.url.startsWith('/TRISTELLAR-IT/api/')
     ) {
       req.url = req.url.slice('/TRISTELLAR-IT'.length);
+    } else if (
+      req.url === '/IT-Department/api' ||
+      req.url.startsWith('/IT-Department/api/')
+    ) {
+      req.url = req.url.slice('/IT-Department'.length);
     }
     next();
   });
@@ -2310,62 +2802,300 @@ async function startServer(): Promise<void> {
     res.json({ ok: true });
   });
 
-  // ---------- Login Email Allowlist Verification & Admin Management ----------
+  // ---------- Email + Password Authentication & Approved Accounts ----------
 
-  app.post('/api/auth/check', async (req: Request, res: Response) => {
-    const verified = await verifyFirebaseToken(req, res);
-    if (!verified) return;
-
-    const approved = isEmailApproved(verified.email);
-    if (!approved) {
-      return res.status(403).json({
-        ok: false,
-        approved: false,
-        email: verified.email,
-        code: 'EMAIL_NOT_APPROVED',
-        error: `Access denied: ${verified.email} is not on the approved login list. Contact the IT administrator (${ADMIN_EMAIL}).`,
-      });
-    }
-
+  app.get('/api/auth/status', (_req: Request, res: Response) => {
     return res.json({
       ok: true,
-      approved: true,
-      email: verified.email,
-      isAdmin: verified.isAdmin,
-      role: verified.isAdmin ? 'IT Lead' : 'IT Operator',
+      adminEmail: ADMIN_EMAIL,
+      needsAdminSetup: !hasAdminPasswordConfigured(),
     });
   });
 
-  app.get('/api/admin/allowed-emails', async (req: Request, res: Response) => {
-    const admin = await requireAdminAuth(req, res);
+  app.post('/api/auth/setup-admin', (req: Request, res: Response) => {
+    if (getEnvAdminPassword().length > 0) {
+      return res.status(409).json({
+        error:
+          'Primary admin password is already configured via server environment secrets. Sign in directly.',
+      });
+    }
+    const existingStore = getAuthUsersStore();
+    if (existingStore.users[ADMIN_EMAIL]?.passwordHash) {
+      return res.status(409).json({
+        error:
+          'Primary admin password has already been claimed. Please sign in with your email and password.',
+      });
+    }
+
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      email?: unknown;
+      password?: unknown;
+      displayName?: unknown;
+    };
+    const suppliedEmail =
+      body.email !== undefined ? normalizeApprovedEmail(body.email) : ADMIN_EMAIL;
+    if (suppliedEmail !== ADMIN_EMAIL) {
+      return res.status(400).json({
+        error: `First-time admin setup is reserved for ${ADMIN_EMAIL}.`,
+      });
+    }
+
+    const pwCheck = validatePasswordInput(body.password);
+    if (!pwCheck.ok) {
+      return res.status(400).json({ error: pwCheck.error });
+    }
+
+    const record = setUserPasswordRecord(
+      ADMIN_EMAIL,
+      pwCheck.value,
+      typeof body.displayName === 'string' && body.displayName.trim()
+        ? body.displayName
+        : 'Primary IT Administrator'
+    );
+    const user: ServerAuthUser = {
+      uid: record.uid,
+      email: record.email,
+      displayName: record.displayName,
+      role: 'IT Lead',
+    };
+    const token = issueSessionToken(user);
+    return res.status(201).json({
+      ok: true,
+      token,
+      user,
+    });
+  });
+
+  app.post('/api/auth/login', (req: Request, res: Response) => {
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      email?: unknown;
+      password?: unknown;
+    };
+    const email = normalizeApprovedEmail(body.email);
+    const password = typeof body.password === 'string' ? body.password : '';
+    if (!email || !password) {
+      return res.status(400).json({
+        error: 'Please enter both your email address and password.',
+      });
+    }
+
+    if (!isEmailApproved(email)) {
+      return res.status(403).json({
+        ok: false,
+        approved: false,
+        code: 'EMAIL_NOT_APPROVED',
+        error: `Access denied: ${email} is not on the approved login list. Contact the IT administrator (${ADMIN_EMAIL}).`,
+      });
+    }
+
+    const usersStore = getAuthUsersStore();
+    const record = usersStore.users[email];
+    const allowedEntry = getAllowedEmailsStore().entries.find((e) => e.email === email);
+
+    if (email === ADMIN_EMAIL) {
+      const envPass = getEnvAdminPassword();
+      if (envPass.length > 0) {
+        if (!verifyConstantTimeSecret(password, envPass)) {
+          return res.status(401).json({ error: 'Invalid email or password.' });
+        }
+      } else if (record?.passwordHash) {
+        if (!verifyPasswordScrypt(password, record.passwordSalt, record.passwordHash)) {
+          return res.status(401).json({ error: 'Invalid email or password.' });
+        }
+      } else {
+        return res.status(409).json({
+          code: 'ADMIN_SETUP_REQUIRED',
+          error: 'Primary administrator password is not set yet. Complete the first-time admin setup form.',
+        });
+      }
+
+      const user: ServerAuthUser = {
+        uid: record?.uid || makeUidForEmail(ADMIN_EMAIL),
+        email: ADMIN_EMAIL,
+        displayName:
+          record?.displayName ||
+          sanitizeEmailLabel(allowedEntry?.label) ||
+          'Primary IT Administrator',
+        role: 'IT Lead',
+      };
+      const token = issueSessionToken(user);
+      return res.json({ ok: true, token, user });
+    }
+
+    if (!record || !record.passwordHash) {
+      return res.status(409).json({
+        code: 'ACCOUNT_ACTIVATION_REQUIRED',
+        error:
+          'Your email is approved, but no password has been set yet. Switch to "Activate Account" below to create your password.',
+      });
+    }
+
+    if (!verifyPasswordScrypt(password, record.passwordSalt, record.passwordHash)) {
+      return res.status(401).json({ error: 'Invalid email or password.' });
+    }
+
+    const user: ServerAuthUser = {
+      uid: record.uid,
+      email: record.email,
+      displayName:
+        sanitizeEmailLabel(allowedEntry?.label) ||
+        record.displayName ||
+        email.split('@')[0] ||
+        'IT Operator',
+      role: 'IT Operator',
+    };
+    const token = issueSessionToken(user);
+    return res.json({ ok: true, token, user });
+  });
+
+  app.post('/api/auth/register', (req: Request, res: Response) => {
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      email?: unknown;
+      password?: unknown;
+      displayName?: unknown;
+    };
+    const email = normalizeApprovedEmail(body.email);
+    if (!email) {
+      return res.status(400).json({ error: 'Please enter a valid email address.' });
+    }
+
+    if (email === ADMIN_EMAIL) {
+      return res.status(409).json({
+        error: hasAdminPasswordConfigured()
+          ? 'Primary administrator account is already active. Please sign in.'
+          : 'Use the first-time administrator setup form to set the primary admin password.',
+      });
+    }
+
+    if (!isEmailApproved(email)) {
+      return res.status(403).json({
+        ok: false,
+        approved: false,
+        code: 'EMAIL_NOT_APPROVED',
+        error: `Access denied: ${email} is not on the approved login list. Ask the IT administrator (${ADMIN_EMAIL}) to approve this email first.`,
+      });
+    }
+
+    const usersStore = getAuthUsersStore();
+    if (usersStore.users[email]?.passwordHash) {
+      return res.status(409).json({
+        error: 'This account already has a password configured. Please sign in instead.',
+      });
+    }
+
+    const pwCheck = validatePasswordInput(body.password);
+    if (!pwCheck.ok) {
+      return res.status(400).json({ error: pwCheck.error });
+    }
+
+    const record = setUserPasswordRecord(
+      email,
+      pwCheck.value,
+      typeof body.displayName === 'string' ? body.displayName : undefined
+    );
+    const user: ServerAuthUser = {
+      uid: record.uid,
+      email: record.email,
+      displayName: record.displayName,
+      role: 'IT Operator',
+    };
+    const token = issueSessionToken(user);
+    return res.status(201).json({ ok: true, token, user });
+  });
+
+  app.get('/api/auth/me', (req: Request, res: Response) => {
+    const user = requireSessionAuth(req, res);
+    if (!user) return;
+    return res.json({ ok: true, user });
+  });
+
+  app.post('/api/auth/change-password', (req: Request, res: Response) => {
+    const user = requireSessionAuth(req, res);
+    if (!user) return;
+
+    if (user.email === ADMIN_EMAIL && getEnvAdminPassword().length > 0) {
+      return res.status(400).json({
+        error:
+          'Primary admin password is managed by the server ADMIN_LOGIN_PASSWORD secret. Update it in Settings > Secrets.',
+      });
+    }
+
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      currentPassword?: unknown;
+      newPassword?: unknown;
+    };
+    const currentPassword =
+      typeof body.currentPassword === 'string' ? body.currentPassword : '';
+    const usersStore = getAuthUsersStore();
+    const record = usersStore.users[user.email];
+    if (
+      !record ||
+      !verifyPasswordScrypt(currentPassword, record.passwordSalt, record.passwordHash)
+    ) {
+      return res.status(401).json({ error: 'Current password is incorrect.' });
+    }
+
+    const pwCheck = validatePasswordInput(body.newPassword);
+    if (!pwCheck.ok) {
+      return res.status(400).json({ error: pwCheck.error });
+    }
+
+    setUserPasswordRecord(user.email, pwCheck.value, record.displayName);
+    return res.json({ ok: true });
+  });
+
+  function formatAllowedEntriesWithPasswordState(entries: AllowedEmailEntry[]) {
+    const usersStore = getAuthUsersStore();
+    const hasEnvAdminPw = getEnvAdminPassword().length > 0;
+    return entries.map((entry) => ({
+      ...entry,
+      hasPassword:
+        entry.email === ADMIN_EMAIL
+          ? hasEnvAdminPw || Boolean(usersStore.users[ADMIN_EMAIL]?.passwordHash)
+          : Boolean(usersStore.users[entry.email]?.passwordHash),
+    }));
+  }
+
+  app.get('/api/admin/allowed-emails', (req: Request, res: Response) => {
+    const admin = requireAdminAuth(req, res);
     if (!admin) return;
     const store = getAllowedEmailsStore();
     return res.json({
       ok: true,
       adminEmail: ADMIN_EMAIL,
       updatedAt: store.updatedAt,
-      entries: store.entries,
+      entries: formatAllowedEntriesWithPasswordState(store.entries),
     });
   });
 
-  app.post('/api/admin/allowed-emails', async (req: Request, res: Response) => {
-    const admin = await requireAdminAuth(req, res);
+  app.post('/api/admin/allowed-emails', (req: Request, res: Response) => {
+    const admin = requireAdminAuth(req, res);
     if (!admin) return;
 
     const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
       email?: unknown;
       label?: unknown;
+      password?: unknown;
     };
     const email = normalizeApprovedEmail(body.email);
     if (!email) {
       return res.status(400).json({
-        error: 'Please enter a valid email address (for example, operator@gmail.com).',
+        error: 'Please enter a valid email address (for example, operator@company.com).',
       });
     }
     if (email === ADMIN_EMAIL) {
       return res.status(400).json({
         error: 'The primary administrator email is already permanently approved.',
       });
+    }
+
+    let optionalPassword = '';
+    if (typeof body.password === 'string' && body.password.length > 0) {
+      const pwCheck = validatePasswordInput(body.password);
+      if (!pwCheck.ok) {
+        return res.status(400).json({ error: pwCheck.error });
+      }
+      optionalPassword = pwCheck.value;
     }
 
     const label = sanitizeEmailLabel(body.label);
@@ -2391,16 +3121,61 @@ async function startServer(): Promise<void> {
         : [...store.entries, entry];
 
     const updated = saveAllowedEmailsStore(nextEntries);
+    if (optionalPassword) {
+      setUserPasswordRecord(email, optionalPassword, label || undefined);
+    }
+
+    const enriched = formatAllowedEntriesWithPasswordState(updated.entries);
     return res.status(existingIdx >= 0 ? 200 : 201).json({
       ok: true,
-      entry: updated.entries.find((item) => item.email === email) || entry,
+      entry: enriched.find((item) => item.email === email) || entry,
       updatedAt: updated.updatedAt,
-      entries: updated.entries,
+      entries: enriched,
     });
   });
 
-  app.delete('/api/admin/allowed-emails', async (req: Request, res: Response) => {
-    const admin = await requireAdminAuth(req, res);
+  app.post('/api/admin/set-password', (req: Request, res: Response) => {
+    const admin = requireAdminAuth(req, res);
+    if (!admin) return;
+
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      email?: unknown;
+      password?: unknown;
+    };
+    const email = normalizeApprovedEmail(body.email);
+    if (!email) {
+      return res.status(400).json({ error: 'A valid target email address is required.' });
+    }
+    if (!isEmailApproved(email)) {
+      return res.status(404).json({
+        error: 'Email must be on the approved login list before assigning a password.',
+      });
+    }
+    if (email === ADMIN_EMAIL && getEnvAdminPassword().length > 0) {
+      return res.status(400).json({
+        error:
+          'Primary admin password is overridden by the server ADMIN_LOGIN_PASSWORD secret.',
+      });
+    }
+
+    const pwCheck = validatePasswordInput(body.password);
+    if (!pwCheck.ok) {
+      return res.status(400).json({ error: pwCheck.error });
+    }
+
+    const allowedEntry = getAllowedEmailsStore().entries.find((e) => e.email === email);
+    setUserPasswordRecord(email, pwCheck.value, allowedEntry?.label || undefined);
+    const store = getAllowedEmailsStore();
+    return res.json({
+      ok: true,
+      email,
+      updatedAt: store.updatedAt,
+      entries: formatAllowedEntriesWithPasswordState(store.entries),
+    });
+  });
+
+  app.delete('/api/admin/allowed-emails', (req: Request, res: Response) => {
+    const admin = requireAdminAuth(req, res);
     if (!admin) return;
 
     const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
@@ -2430,12 +3205,343 @@ async function startServer(): Promise<void> {
     const updated = saveAllowedEmailsStore(
       store.entries.filter((item) => item.email !== targetEmail)
     );
+    const authUsers = getAuthUsersStore();
+    if (authUsers.users[targetEmail]) {
+      delete authUsers.users[targetEmail];
+      saveAuthUsersStore(authUsers);
+    }
+
     return res.json({
       ok: true,
       removed: targetEmail,
       updatedAt: updated.updatedAt,
-      entries: updated.entries,
+      entries: formatAllowedEntriesWithPasswordState(updated.entries),
     });
+  });
+
+  // ---------- Protected CMMS State, Team Collaboration, Monitor & Preferences Routes ----------
+
+  app.get('/api/cmms/state', (req: Request, res: Response) => {
+    const user = requireSessionAuth(req, res);
+    if (!user) return;
+    cmmsStore = ensureCmmsStateStore();
+    return res.json({ ok: true, database: cmmsStore.payload });
+  });
+
+  app.put('/api/cmms/state', (req: Request, res: Response) => {
+    const user = requireSessionAuth(req, res);
+    if (!user) return;
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      database?: unknown;
+    };
+    if (!body.database || typeof body.database !== 'object') {
+      return res.status(400).json({ error: 'Invalid CMMS database payload.' });
+    }
+    cmmsStore = saveCmmsStateStore(
+      body.database as Partial<CmmsDatabase> as CmmsDatabase,
+      user.displayName
+    );
+    return res.json({
+      ok: true,
+      updatedAt: cmmsStore.updatedAt,
+      database: cmmsStore.payload,
+    });
+  });
+
+  app.post('/api/cmms/reset', (req: Request, res: Response) => {
+    const user = requireSessionAuth(req, res);
+    if (!user) return;
+    const fresh = normalizeCmmsPayloadServer(structuredClone(SEED_DATABASE));
+    cmmsStore = saveCmmsStateStore(fresh, user.displayName);
+    return res.json({ ok: true, database: cmmsStore.payload });
+  });
+
+  app.get('/api/team/state', (req: Request, res: Response) => {
+    const user = requireSessionAuth(req, res);
+    if (!user) return;
+    teamCollabStore = ensureTeamCollabStore();
+    return res.json({
+      ok: true,
+      messages: teamCollabStore.messages,
+      notes: teamCollabStore.notes,
+    });
+  });
+
+  app.post('/api/team/messages', (req: Request, res: Response) => {
+    const user = requireSessionAuth(req, res);
+    if (!user) return;
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Partial<TeamChatMessage>;
+    const content = typeof body.content === 'string' ? body.content.trim().slice(0, 4000) : '';
+    if (!content) {
+      return res.status(400).json({ error: 'Message content cannot be empty.' });
+    }
+    const validChannels = new Set<TeamChatMessage['channel']>([
+      'general-it',
+      'branch-support',
+      'maintenance-ops',
+      'parts-procurement',
+    ]);
+    const channel = validChannels.has(body.channel as TeamChatMessage['channel'])
+      ? (body.channel as TeamChatMessage['channel'])
+      : 'general-it';
+    const msgId =
+      typeof body.id === 'string' && body.id.trim()
+        ? body.id.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128)
+        : makeId('msg');
+    const created: TeamChatMessage = {
+      id: msgId,
+      channel,
+      sender: user.displayName.slice(0, 80),
+      senderRole: user.role.slice(0, 60),
+      content,
+      assetCode: typeof body.assetCode === 'string' && body.assetCode.trim()
+        ? body.assetCode.trim().slice(0, 64)
+        : undefined,
+      branchLocation: typeof body.branchLocation === 'string' && body.branchLocation.trim()
+        ? body.branchLocation.trim().slice(0, 64)
+        : undefined,
+      createdAt:
+        typeof body.createdAt === 'string' && !Number.isNaN(Date.parse(body.createdAt))
+          ? body.createdAt.slice(0, 40)
+          : new Date().toISOString(),
+    };
+    const nextMsgs = teamCollabStore.messages.some((m) => m.id === created.id)
+      ? teamCollabStore.messages.map((m) => (m.id === created.id ? created : m))
+      : [...teamCollabStore.messages, created];
+    teamCollabStore = saveTeamCollabStore({
+      ...teamCollabStore,
+      messages: nextMsgs,
+    });
+    return res.status(201).json({ ok: true, message: created });
+  });
+
+  app.delete('/api/team/messages/:id', (req: Request, res: Response) => {
+    const user = requireSessionAuth(req, res);
+    if (!user) return;
+    const id = String(req.params.id || '').trim();
+    if (!id) return res.status(400).json({ error: 'Missing message ID.' });
+    teamCollabStore = saveTeamCollabStore({
+      ...teamCollabStore,
+      messages: teamCollabStore.messages.filter((m) => m.id !== id),
+    });
+    return res.json({ ok: true });
+  });
+
+  app.put('/api/team/notes', (req: Request, res: Response) => {
+    const user = requireSessionAuth(req, res);
+    if (!user) return;
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Partial<ItNote>;
+    const noteId =
+      typeof body.id === 'string' && body.id.trim()
+        ? body.id.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128)
+        : makeId('note');
+    const nowIso = new Date().toISOString();
+    const category: NoteCategory = VALID_NOTE_CATEGORIES.has(body.category as NoteCategory)
+      ? (body.category as NoteCategory)
+      : 'Handover';
+    const upserted: ItNote = {
+      id: noteId,
+      title:
+        typeof body.title === 'string' && body.title.trim()
+          ? body.title.trim().slice(0, 160)
+          : 'Untitled Note',
+      content:
+        typeof body.content === 'string' && body.content.trim()
+          ? body.content.trim().slice(0, 8000)
+          : ' ',
+      category,
+      branchLocation:
+        typeof body.branchLocation === 'string' ? body.branchLocation.trim().slice(0, 64) : '',
+      assetCode:
+        typeof body.assetCode === 'string' ? body.assetCode.trim().slice(0, 64) : '',
+      author:
+        typeof body.author === 'string' && body.author.trim()
+          ? body.author.trim().slice(0, 80)
+          : user.displayName,
+      pinned: Boolean(body.pinned),
+      createdAt:
+        typeof body.createdAt === 'string' && !Number.isNaN(Date.parse(body.createdAt))
+          ? body.createdAt.slice(0, 40)
+          : nowIso,
+      updatedAt:
+        typeof body.updatedAt === 'string' && !Number.isNaN(Date.parse(body.updatedAt))
+          ? body.updatedAt.slice(0, 40)
+          : nowIso,
+    };
+    const nextNotes = teamCollabStore.notes.some((n) => n.id === upserted.id)
+      ? teamCollabStore.notes.map((n) => (n.id === upserted.id ? upserted : n))
+      : [upserted, ...teamCollabStore.notes];
+    teamCollabStore = saveTeamCollabStore({
+      ...teamCollabStore,
+      notes: nextNotes,
+    });
+    return res.json({ ok: true, note: upserted });
+  });
+
+  app.delete('/api/team/notes/:id', (req: Request, res: Response) => {
+    const user = requireSessionAuth(req, res);
+    if (!user) return;
+    const id = String(req.params.id || '').trim();
+    if (!id) return res.status(400).json({ error: 'Missing note ID.' });
+    teamCollabStore = saveTeamCollabStore({
+      ...teamCollabStore,
+      notes: teamCollabStore.notes.filter((n) => n.id !== id),
+    });
+    return res.json({ ok: true });
+  });
+
+  app.get('/api/monitor/state', (req: Request, res: Response) => {
+    const user = requireSessionAuth(req, res);
+    if (!user) return;
+    monitorStore = ensureMonitorStore();
+    return res.json({
+      ok: true,
+      monitorState: monitorStore.monitorState,
+      deltas: monitorStore.deltas,
+    });
+  });
+
+  app.post('/api/monitor/deltas/upsert', (req: Request, res: Response) => {
+    const user = requireSessionAuth(req, res);
+    if (!user) return;
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      deltas?: unknown;
+      monitorState?: unknown;
+    };
+    const incomingDeltas = Array.isArray(body.deltas) ? (body.deltas as CmmsDelta[]) : [];
+    const byId = new Map<string, CmmsDelta>();
+    for (const d of monitorStore.deltas) {
+      if (d?.id) byId.set(d.id, d);
+    }
+    for (const d of incomingDeltas.slice(0, 200)) {
+      if (d?.id) byId.set(d.id, d);
+    }
+    const nextMonitorState =
+      body.monitorState && typeof body.monitorState === 'object'
+        ? (body.monitorState as MonitorState)
+        : monitorStore.monitorState;
+    monitorStore = saveMonitorStore({
+      monitorState: nextMonitorState,
+      deltas: Array.from(byId.values()),
+    });
+    return res.json({
+      ok: true,
+      monitorState: monitorStore.monitorState,
+      deltas: monitorStore.deltas,
+    });
+  });
+
+  app.patch('/api/monitor/deltas/:id', (req: Request, res: Response) => {
+    const user = requireSessionAuth(req, res);
+    if (!user) return;
+    const id = String(req.params.id || '').trim();
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      status?: unknown;
+    };
+    const status = String(body.status || '') as DeltaStatus;
+    if (status !== 'unacknowledged' && status !== 'acknowledged' && status !== 'resolved') {
+      return res.status(400).json({ error: 'Invalid delta alert status.' });
+    }
+    const nowIso = new Date().toISOString();
+    let updatedItem: CmmsDelta | null = null;
+    const nextDeltas = monitorStore.deltas.map((d) => {
+      if (d.id !== id) return d;
+      updatedItem = {
+        ...d,
+        status,
+        acknowledgedBy: user.displayName,
+        acknowledgedAt: nowIso,
+        updatedAt: nowIso,
+      };
+      return updatedItem;
+    });
+    monitorStore = saveMonitorStore({
+      ...monitorStore,
+      deltas: nextDeltas,
+    });
+    return res.json({ ok: true, delta: updatedItem });
+  });
+
+  app.post('/api/monitor/deltas/bulk-status', (req: Request, res: Response) => {
+    const user = requireSessionAuth(req, res);
+    if (!user) return;
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      ids?: unknown;
+      status?: unknown;
+    };
+    const ids = Array.isArray(body.ids)
+      ? new Set(body.ids.map((v) => String(v || '').trim()).filter(Boolean))
+      : new Set<string>();
+    const status = String(body.status || '') as DeltaStatus;
+    if (status !== 'unacknowledged' && status !== 'acknowledged' && status !== 'resolved') {
+      return res.status(400).json({ error: 'Invalid delta alert status.' });
+    }
+    const nowIso = new Date().toISOString();
+    monitorStore = saveMonitorStore({
+      ...monitorStore,
+      deltas: monitorStore.deltas.map((d) =>
+        ids.has(d.id)
+          ? {
+              ...d,
+              status,
+              acknowledgedBy: user.displayName,
+              acknowledgedAt: nowIso,
+              updatedAt: nowIso,
+            }
+          : d
+      ),
+    });
+    return res.json({ ok: true });
+  });
+
+  app.get('/api/preferences', (req: Request, res: Response) => {
+    const user = requireSessionAuth(req, res);
+    if (!user) return;
+    const store = readPreferencesStore();
+    return res.json({ ok: true, preferences: store[user.uid] || null });
+  });
+
+  app.put('/api/preferences', (req: Request, res: Response) => {
+    const user = requireSessionAuth(req, res);
+    if (!user) return;
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      theme?: unknown;
+      officeLayout?: unknown;
+    };
+    const store = readPreferencesStore();
+    const prev = store[user.uid] || {};
+    const theme =
+      body.theme === 'dark' || body.theme === 'light'
+        ? body.theme
+        : prev.theme || 'light';
+
+    let officeLayout = prev.officeLayout || {};
+    if (body.officeLayout && typeof body.officeLayout === 'object') {
+      const sanitized: Record<string, { x: number; z: number }> = {};
+      for (const [key, val] of Object.entries(
+        body.officeLayout as Record<string, { x?: unknown; z?: unknown }>
+      ).slice(0, 40)) {
+        if (
+          val &&
+          typeof val.x === 'number' &&
+          Number.isFinite(val.x) &&
+          typeof val.z === 'number' &&
+          Number.isFinite(val.z)
+        ) {
+          sanitized[key.slice(0, 64)] = { x: val.x, z: val.z };
+        }
+      }
+      officeLayout = sanitized;
+    }
+
+    const updated: WorkspacePreferencesRecord = {
+      theme,
+      officeLayout,
+      updatedAt: new Date().toISOString(),
+    };
+    store[user.uid] = updated;
+    savePreferencesStore(store);
+    return res.json({ ok: true, preferences: updated });
   });
 
   // ---------- Public Ruijie Voucher Registration Route ----------
@@ -2517,14 +3623,14 @@ async function startServer(): Promise<void> {
 
   // ---------- Protected Voucher Portal Routes ----------
 
-  app.get('/api/vouchers', async (req: Request, res: Response) => {
-    const user = await requireFirebaseAuth(req, res);
+  app.get('/api/vouchers', (req: Request, res: Response) => {
+    const user = requireSessionAuth(req, res);
     if (!user) return;
     res.json({ submissions: vouchersStore.submissions });
   });
 
-  app.delete('/api/vouchers/:id', async (req: Request, res: Response) => {
-    const user = await requireFirebaseAuth(req, res);
+  app.delete('/api/vouchers/:id', (req: Request, res: Response) => {
+    const user = requireSessionAuth(req, res);
     if (!user) return;
     const id = String(req.params.id || '').trim();
     if (!id) return res.status(400).json({ error: 'Missing submission ID.' });
@@ -2533,11 +3639,11 @@ async function startServer(): Promise<void> {
     res.json({ ok: true });
   });
 
-  // ---------- Protected Stateless Delta Monitor AI Sync Route ----------
+  // ---------- Protected Delta Monitor AI Sync Route ----------
 
   app.post('/api/monitor/sync', async (req: Request, res: Response) => {
     try {
-      const authUser = await requireFirebaseAuth(req, res);
+      const authUser = requireSessionAuth(req, res);
       if (!authUser) return;
 
       const syncStartedAt = new Date().toISOString();
@@ -2679,6 +3785,18 @@ async function startServer(): Promise<void> {
         updatedAt: nowIso,
       };
 
+      const deltaMap = new Map<string, CmmsDelta>();
+      for (const existingDelta of monitorStore.deltas) {
+        if (existingDelta?.id) deltaMap.set(existingDelta.id, existingDelta);
+      }
+      for (const nextDelta of upsertedDeltas) {
+        deltaMap.set(nextDelta.id, nextDelta);
+      }
+      monitorStore = saveMonitorStore({
+        monitorState: nextMonitorState,
+        deltas: Array.from(deltaMap.values()),
+      });
+
       return res.json({
         synced: true,
         skippedGemini: !usedGemini,
@@ -2718,10 +3836,10 @@ async function startServer(): Promise<void> {
   // ---------- Protected Stateless AI Agent Chat Route ----------
 
   app.post(
-    ['/api/agent/chat', '/TRISTELLAR-IT/api/agent/chat'],
+    ['/api/agent/chat', '/TRISTELLAR-IT/api/agent/chat', '/IT-Department/api/agent/chat'],
     async (req: Request, res: Response) => {
       try {
-        const user = await requireFirebaseAuth(req, res);
+        const user = requireSessionAuth(req, res);
         if (!user) return;
         const operatorName = user.displayName;
 

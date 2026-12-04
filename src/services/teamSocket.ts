@@ -1,16 +1,3 @@
-import {
-  collection,
-  deleteDoc,
-  doc,
-  getDocs,
-  onSnapshot,
-  query,
-  serverTimestamp,
-  setDoc,
-  updateDoc,
-  where,
-  writeBatch,
-} from 'firebase/firestore';
 import type {
   CmmsDelta,
   ItNote,
@@ -19,8 +6,7 @@ import type {
   TeamChatMessage,
   WifiVoucherSubmission,
 } from '../types/cmms';
-import { OperationType, auth, db, handleFirestoreError } from '../firebase';
-import { ensureUserProfile, getAuthUser } from './auth';
+import { authedApiFetch, getAuthToken, getAuthUser } from './auth';
 
 export type TeamSocketEvent =
   | {
@@ -222,14 +208,12 @@ export function getOrCreateClientId(): string {
 type EventListener = (event: TeamSocketEvent) => void;
 type StatusListener = (connected: boolean) => void;
 
-class TeamFirestoreRealtimeClient {
+class TeamApiRealtimeClient {
   private eventListeners = new Set<EventListener>();
   private statusListeners = new Set<StatusListener>();
   private currentPresence: OnlinePresenceUser | null = null;
   private connected = false;
-  private unsubNotes: (() => void) | null = null;
-  private unsubMessages: (() => void) | null = null;
-  private knownNoteIds = new Set<string>();
+  private pollTimer: number | null = null;
 
   connect(presence: OnlinePresenceUser): void {
     const bound = this.bindPresenceToAccount(presence);
@@ -239,269 +223,61 @@ class TeamFirestoreRealtimeClient {
       onlineUsers: [bound],
     });
 
-    const fbUser = auth.currentUser;
-    if (!fbUser) {
+    if (!getAuthToken()) {
       this.setConnected(false);
       return;
     }
 
-    void this.initAndSubscribe(fbUser.uid, bound);
+    void this.syncFromServer(bound);
+    if (this.pollTimer !== null) {
+      window.clearInterval(this.pollTimer);
+    }
+    this.pollTimer = window.setInterval(() => {
+      if (getAuthToken() && this.currentPresence) {
+        void this.syncFromServer(this.currentPresence);
+      }
+    }, 30000);
   }
 
-  private async initAndSubscribe(
-    uid: string,
-    boundPresence: OnlinePresenceUser
-  ): Promise<void> {
-    this.teardownListeners();
-
+  private async syncFromServer(boundPresence: OnlinePresenceUser): Promise<LocalCollabCache> {
     try {
-      if (auth.currentUser) {
-        await ensureUserProfile(auth.currentUser);
+      const res = await authedApiFetch<{
+        messages?: TeamChatMessage[];
+        notes?: ItNote[];
+      }>('/api/team/state', { method: 'GET' });
+      if (res.ok) {
+        const messages = Array.isArray(res.data.messages) ? res.data.messages : [];
+        const notes = Array.isArray(res.data.notes) ? res.data.notes : [];
+        const result = { messages, notes };
+        saveLocalTeamCache(result);
+        this.setConnected(true);
+        this.emitEvent({
+          type: 'team:init',
+          messages,
+          notes,
+          onlineUsers: [boundPresence],
+        });
+        return result;
       }
-
-      const initial = await this.loadInitialStateForUid(uid);
-      this.emitEvent({
-        type: 'team:init',
-        messages: initial.messages,
-        notes: initial.notes,
-        onlineUsers: [boundPresence],
-      });
-
-      const notesPath = `users/${uid}/itNotes`;
-      const messagesPath = `users/${uid}/teamMessages`;
-
-      const notesQ = query(
-        collection(db, 'users', uid, 'itNotes'),
-        where('ownerId', '==', uid)
-      );
-      let firstNotesSnap = true;
-      this.unsubNotes = onSnapshot(
-        notesQ,
-        (snapshot) => {
-          this.setConnected(true);
-          this.knownNoteIds.clear();
-          const notesList: ItNote[] = [];
-          snapshot.forEach((docSnap) => {
-            this.knownNoteIds.add(docSnap.id);
-            const d = docSnap.data();
-            notesList.push({
-              id: String(d.id || docSnap.id),
-              title: String(d.title || ''),
-              content: String(d.content || ''),
-              category: (d.category || 'Handover') as ItNote['category'],
-              branchLocation: String(d.branchLocation || ''),
-              assetCode: String(d.assetCode || ''),
-              author: String(d.author || 'IT Operator'),
-              pinned: Boolean(d.pinned),
-              createdAt: String(d.clientCreatedAt || new Date().toISOString()),
-              updatedAt: String(d.clientUpdatedAt || new Date().toISOString()),
-            });
-          });
-
-          if (firstNotesSnap) {
-            firstNotesSnap = false;
-            return;
-          }
-
-          const cache = loadLocalTeamCache();
-          const sortedNotes = notesList.sort((a, b) => {
-            if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
-            return new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime();
-          });
-          saveLocalTeamCache({ ...cache, notes: sortedNotes });
-          this.emitEvent({
-            type: 'team:init',
-            messages: cache.messages,
-            notes: sortedNotes,
-            onlineUsers: [boundPresence],
-          });
-        },
-        (error) => {
-          this.setConnected(false);
-          handleFirestoreError(error, OperationType.GET, notesPath);
-        }
-      );
-
-      const messagesQ = query(
-        collection(db, 'users', uid, 'teamMessages'),
-        where('ownerId', '==', uid)
-      );
-      let firstMessagesSnap = true;
-      this.unsubMessages = onSnapshot(
-        messagesQ,
-        (snapshot) => {
-          this.setConnected(true);
-          const msgList: TeamChatMessage[] = [];
-          snapshot.forEach((docSnap) => {
-            const d = docSnap.data();
-            msgList.push({
-              id: String(d.id || docSnap.id),
-              channel: (d.channel || 'general-it') as TeamChatMessage['channel'],
-              sender: String(d.sender || 'IT Operator'),
-              senderRole: String(d.senderRole || 'IT Operator'),
-              content: String(d.content || ''),
-              assetCode: d.assetCode ? String(d.assetCode) : undefined,
-              branchLocation: d.branchLocation ? String(d.branchLocation) : undefined,
-              createdAt: String(d.clientCreatedAt || new Date().toISOString()),
-            });
-          });
-
-          if (firstMessagesSnap) {
-            firstMessagesSnap = false;
-            return;
-          }
-
-          const cache = loadLocalTeamCache();
-          const sortedMsgs = msgList
-            .sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime())
-            .slice(-400);
-          saveLocalTeamCache({ ...cache, messages: sortedMsgs });
-          this.emitEvent({
-            type: 'team:init',
-            messages: sortedMsgs,
-            notes: cache.notes,
-            onlineUsers: [boundPresence],
-          });
-        },
-        (error) => {
-          this.setConnected(false);
-          handleFirestoreError(error, OperationType.GET, messagesPath);
-        }
-      );
-
-      this.setConnected(true);
     } catch {
-      this.setConnected(false);
-    }
-  }
-
-  private async loadInitialStateForUid(uid: string): Promise<LocalCollabCache> {
-    const notesPath = `users/${uid}/itNotes`;
-    const messagesPath = `users/${uid}/teamMessages`;
-
-    let notes: ItNote[] = [];
-    let messages: TeamChatMessage[] = [];
-
-    try {
-      const notesSnap = await getDocs(
-        query(collection(db, 'users', uid, 'itNotes'), where('ownerId', '==', uid))
-      );
-      this.knownNoteIds.clear();
-      notesSnap.forEach((docSnap) => {
-        this.knownNoteIds.add(docSnap.id);
-        const d = docSnap.data();
-        notes.push({
-          id: String(d.id || docSnap.id),
-          title: String(d.title || ''),
-          content: String(d.content || ''),
-          category: (d.category || 'Handover') as ItNote['category'],
-          branchLocation: String(d.branchLocation || ''),
-          assetCode: String(d.assetCode || ''),
-          author: String(d.author || 'IT Operator'),
-          pinned: Boolean(d.pinned),
-          createdAt: String(d.clientCreatedAt || new Date().toISOString()),
-          updatedAt: String(d.clientUpdatedAt || new Date().toISOString()),
-        });
-      });
-    } catch (err) {
-      handleFirestoreError(err, OperationType.LIST, notesPath);
+      // fall back to local cache
     }
 
-    try {
-      const msgSnap = await getDocs(
-        query(collection(db, 'users', uid, 'teamMessages'), where('ownerId', '==', uid))
-      );
-      msgSnap.forEach((docSnap) => {
-        const d = docSnap.data();
-        messages.push({
-          id: String(d.id || docSnap.id),
-          channel: (d.channel || 'general-it') as TeamChatMessage['channel'],
-          sender: String(d.sender || 'IT Operator'),
-          senderRole: String(d.senderRole || 'IT Operator'),
-          content: String(d.content || ''),
-          assetCode: d.assetCode ? String(d.assetCode) : undefined,
-          branchLocation: d.branchLocation ? String(d.branchLocation) : undefined,
-          createdAt: String(d.clientCreatedAt || new Date().toISOString()),
-        });
-      });
-    } catch (err) {
-      handleFirestoreError(err, OperationType.LIST, messagesPath);
-    }
-
-    if (notes.length === 0 && messages.length === 0) {
-      const seed = structuredClone(SEED_FALLBACK_CACHE);
-      const batch = writeBatch(db);
-      for (const note of seed.notes) {
-        const safeId = sanitizeDocId(note.id, 'note');
-        this.knownNoteIds.add(safeId);
-        batch.set(doc(db, 'users', uid, 'itNotes', safeId), {
-          id: safeId,
-          ownerId: uid,
-          title: note.title.slice(0, 160),
-          content: note.content.slice(0, 8000),
-          category: note.category,
-          branchLocation: (note.branchLocation || '').slice(0, 64),
-          assetCode: (note.assetCode || '').slice(0, 64),
-          author: note.author.slice(0, 80),
-          pinned: Boolean(note.pinned),
-          clientCreatedAt: note.createdAt.slice(0, 40),
-          clientUpdatedAt: note.updatedAt.slice(0, 40),
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      }
-      for (const msg of seed.messages) {
-        const safeId = sanitizeDocId(msg.id, 'msg');
-        batch.set(doc(db, 'users', uid, 'teamMessages', safeId), {
-          id: safeId,
-          ownerId: uid,
-          channel: msg.channel,
-          sender: msg.sender.slice(0, 80),
-          senderRole: (msg.senderRole || 'IT Operator').slice(0, 60),
-          content: msg.content.slice(0, 4000),
-          assetCode: (msg.assetCode || '').slice(0, 64),
-          branchLocation: (msg.branchLocation || '').slice(0, 64),
-          clientCreatedAt: msg.createdAt.slice(0, 40),
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      }
-      try {
-        await batch.commit();
-        notes = seed.notes;
-        messages = seed.messages;
-      } catch (err) {
-        handleFirestoreError(err, OperationType.WRITE, notesPath);
-      }
-    }
-
-    notes.sort((a, b) => {
-      if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
-      return new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime();
+    this.setConnected(false);
+    const fallback = loadLocalTeamCache();
+    this.emitEvent({
+      type: 'team:init',
+      messages: fallback.messages,
+      notes: fallback.notes,
+      onlineUsers: [boundPresence],
     });
-    messages = messages
-      .sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime())
-      .slice(-400);
-
-    const result = { messages, notes };
-    saveLocalTeamCache(result);
-    return result;
+    return fallback;
   }
 
   async loadInitialState(): Promise<LocalCollabCache> {
-    const fbUser = auth.currentUser;
-    if (fbUser) {
-      await ensureUserProfile(fbUser);
-      const data = await this.loadInitialStateForUid(fbUser.uid);
-      this.emitEvent({
-        type: 'team:init',
-        messages: data.messages,
-        notes: data.notes,
-        onlineUsers: this.currentPresence ? [this.currentPresence] : undefined,
-      });
-      return data;
+    if (getAuthToken() && this.currentPresence) {
+      return this.syncFromServer(this.currentPresence);
     }
-
     const fallback = loadLocalTeamCache();
     this.emitEvent({
       type: 'team:init',
@@ -566,30 +342,11 @@ class TeamFirestoreRealtimeClient {
     });
     this.emitEvent({ type: 'chat:created', message: boundMessage });
 
-    const fbUser = auth.currentUser;
-    if (!fbUser || !boundMessage.content) return;
-
-    void (async () => {
-      await ensureUserProfile(fbUser);
-      const path = `users/${fbUser.uid}/teamMessages/${safeId}`;
-      try {
-        await setDoc(doc(db, 'users', fbUser.uid, 'teamMessages', safeId), {
-          id: safeId,
-          ownerId: fbUser.uid,
-          channel: boundMessage.channel,
-          sender: boundMessage.sender,
-          senderRole: boundMessage.senderRole,
-          content: boundMessage.content,
-          assetCode: boundMessage.assetCode || '',
-          branchLocation: boundMessage.branchLocation || '',
-          clientCreatedAt: (boundMessage.createdAt || new Date().toISOString()).slice(0, 40),
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      } catch (err) {
-        handleFirestoreError(err, OperationType.CREATE, path);
-      }
-    })();
+    if (!getAuthToken() || !boundMessage.content) return;
+    void authedApiFetch('/api/team/messages', {
+      method: 'POST',
+      body: JSON.stringify(boundMessage),
+    }).catch(() => undefined);
   }
 
   deleteChatMessage(id: string): void {
@@ -601,18 +358,10 @@ class TeamFirestoreRealtimeClient {
     });
     this.emitEvent({ type: 'chat:deleted', id: safeId });
 
-    const fbUser = auth.currentUser;
-    if (!fbUser) return;
-
-    void (async () => {
-      await ensureUserProfile(fbUser);
-      const path = `users/${fbUser.uid}/teamMessages/${safeId}`;
-      try {
-        await deleteDoc(doc(db, 'users', fbUser.uid, 'teamMessages', safeId));
-      } catch (err) {
-        handleFirestoreError(err, OperationType.DELETE, path);
-      }
-    })();
+    if (!getAuthToken()) return;
+    void authedApiFetch(`/api/team/messages/${encodeURIComponent(safeId)}`, {
+      method: 'DELETE',
+    }).catch(() => undefined);
   }
 
   upsertNote(note: ItNote): void {
@@ -637,54 +386,11 @@ class TeamFirestoreRealtimeClient {
     });
     this.emitEvent({ type: 'note:upserted', note: cleanedNote });
 
-    const fbUser = auth.currentUser;
-    if (!fbUser) return;
-
-    void (async () => {
-      await ensureUserProfile(fbUser);
-      const path = `users/${fbUser.uid}/itNotes/${safeId}`;
-      const ref = doc(db, 'users', fbUser.uid, 'itNotes', safeId);
-      const isUpdate = this.knownNoteIds.has(safeId);
-
-      try {
-        if (isUpdate) {
-          await updateDoc(ref, {
-            title: cleanedNote.title,
-            content: cleanedNote.content,
-            category: cleanedNote.category,
-            branchLocation: cleanedNote.branchLocation || '',
-            assetCode: cleanedNote.assetCode || '',
-            author: cleanedNote.author,
-            pinned: Boolean(cleanedNote.pinned),
-            clientUpdatedAt: cleanedNote.updatedAt,
-            updatedAt: serverTimestamp(),
-          });
-        } else {
-          await setDoc(ref, {
-            id: safeId,
-            ownerId: fbUser.uid,
-            title: cleanedNote.title,
-            content: cleanedNote.content,
-            category: cleanedNote.category,
-            branchLocation: cleanedNote.branchLocation || '',
-            assetCode: cleanedNote.assetCode || '',
-            author: cleanedNote.author,
-            pinned: Boolean(cleanedNote.pinned),
-            clientCreatedAt: cleanedNote.createdAt,
-            clientUpdatedAt: cleanedNote.updatedAt,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
-          this.knownNoteIds.add(safeId);
-        }
-      } catch (err) {
-        handleFirestoreError(
-          err,
-          isUpdate ? OperationType.UPDATE : OperationType.CREATE,
-          path
-        );
-      }
-    })();
+    if (!getAuthToken()) return;
+    void authedApiFetch('/api/team/notes', {
+      method: 'PUT',
+      body: JSON.stringify(cleanedNote),
+    }).catch(() => undefined);
   }
 
   deleteNote(id: string): void {
@@ -696,19 +402,10 @@ class TeamFirestoreRealtimeClient {
     });
     this.emitEvent({ type: 'note:deleted', id: safeId });
 
-    const fbUser = auth.currentUser;
-    if (!fbUser) return;
-
-    void (async () => {
-      await ensureUserProfile(fbUser);
-      const path = `users/${fbUser.uid}/itNotes/${safeId}`;
-      try {
-        await deleteDoc(doc(db, 'users', fbUser.uid, 'itNotes', safeId));
-        this.knownNoteIds.delete(safeId);
-      } catch (err) {
-        handleFirestoreError(err, OperationType.DELETE, path);
-      }
-    })();
+    if (!getAuthToken()) return;
+    void authedApiFetch(`/api/team/notes/${encodeURIComponent(safeId)}`, {
+      method: 'DELETE',
+    }).catch(() => undefined);
   }
 
   onEvent(listener: EventListener): () => void {
@@ -726,23 +423,14 @@ class TeamFirestoreRealtimeClient {
     };
   }
 
-  private teardownListeners(): void {
-    if (this.unsubNotes) {
-      this.unsubNotes();
-      this.unsubNotes = null;
-    }
-    if (this.unsubMessages) {
-      this.unsubMessages();
-      this.unsubMessages = null;
-    }
-  }
-
   disconnect(): void {
     this.currentPresence = null;
-    this.teardownListeners();
-    this.knownNoteIds.clear();
+    if (this.pollTimer !== null) {
+      window.clearInterval(this.pollTimer);
+      this.pollTimer = null;
+    }
     this.setConnected(false);
   }
 }
 
-export const teamSocket = new TeamFirestoreRealtimeClient();
+export const teamSocket = new TeamApiRealtimeClient();

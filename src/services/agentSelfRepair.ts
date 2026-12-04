@@ -9,7 +9,7 @@ import {
   normalizeApiBaseUrl,
   saveApiBaseUrl,
 } from './apiOrigin';
-import { getFirebaseIdToken } from './auth';
+import { getAuthToken } from './auth';
 
 export interface AnalyzedAgentError {
   category: AgentErrorCategory;
@@ -46,7 +46,7 @@ export function analyzeAgentError(rawError: string): AnalyzedAgentError {
       diagnosis:
         'Your operator authentication session token expired or was rejected.',
       fixHint:
-        'Sign out and sign back in with your Google account to obtain a fresh session token.',
+        'Sign out and sign back in with your email and password to obtain a fresh session token.',
     };
   }
 
@@ -163,11 +163,11 @@ export async function runAgentSelfRepair(params: {
   onProgress?.(`Analyzing error (${analysis.category}): ${analysis.diagnosis}`);
 
   if (analysis.category === 'auth') {
-    const hasToken = Boolean(await getFirebaseIdToken());
+    const hasToken = Boolean(getAuthToken());
     checksRun.push(
       hasToken
-        ? 'Verified Firebase ID token present in memory; server rejected token'
-        : 'No Firebase ID token present in memory'
+        ? 'Verified session token present in memory; server rejected token'
+        : 'No operator session token present in memory'
     );
   }
 

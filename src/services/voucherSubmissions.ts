@@ -4,7 +4,7 @@ import type {
   WifiVoucherSubmission,
 } from '../types/cmms';
 import { getApiCandidateUrls } from './apiOrigin';
-import { getFirebaseIdToken } from './auth';
+import { getAuthToken } from './auth';
 
 export const GITHUB_PAGES_BASE_URL = 'https://vhon282.github.io/TRISTELLAR-IT/';
 
@@ -144,7 +144,7 @@ export async function submitPublicVoucherRegistration(
 }
 
 export async function fetchRemoteVoucherSubmissions(): Promise<WifiVoucherSubmission[]> {
-  const token = await getFirebaseIdToken();
+  const token = getAuthToken();
   if (!token) return [];
   const candidates = getApiCandidateUrls('/api/vouchers');
   for (const endpoint of candidates) {
@@ -171,7 +171,7 @@ export async function fetchRemoteVoucherSubmissions(): Promise<WifiVoucherSubmis
 
 export async function deleteRemoteVoucherSubmission(id: string): Promise<void> {
   removeLocalVoucherSubmission(id);
-  const token = await getFirebaseIdToken();
+  const token = getAuthToken();
   if (!token) return;
   const candidates = getApiCandidateUrls(`/api/vouchers/${encodeURIComponent(id)}`);
   for (const endpoint of candidates) {

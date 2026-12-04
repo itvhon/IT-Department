@@ -1,14 +1,4 @@
 import {
-  collection,
-  doc,
-  getDocs,
-  onSnapshot,
-  query,
-  serverTimestamp,
-  where,
-  writeBatch,
-} from 'firebase/firestore';
-import {
   AssetBundle,
   CmmsDatabase,
   GoogleSheetLink,
@@ -21,8 +11,7 @@ import {
   DEFAULT_GOOGLE_SHEET_LINKS,
   SEED_DATABASE,
 } from '../data/seedData';
-import { OperationType, auth, db, handleFirestoreError } from '../firebase';
-import { ensureUserProfile } from './auth';
+import { authedApiFetch, getAuthToken } from './auth';
 
 const STORAGE_KEY = 'opsmaint_cmms_db_v1';
 const THEME_KEY = 'opsmaint_cmms_theme';
@@ -34,294 +23,32 @@ export interface CmmsStorageAdapter {
   reset(): Promise<CmmsDatabase>;
 }
 
-const SECTION_KEYS = [
-  'assets',
-  'maintenanceTasks',
-  'spareParts',
-  'disposalItems',
-  'anydeskEntries',
-  'radioEntries',
-  'wifiAuthorizedDevices',
-  'wifiVouchers',
-  'helpdeskReports',
-  'helpdeskTickets',
-  'googleSheetLinks',
-  'assetBundles',
-] as const;
-
-type CmmsSectionKey = (typeof SECTION_KEYS)[number];
-
-const CHUNK_SIZE = 350;
-
-function stripUndefinedDeep<T>(value: T): T {
-  if (Array.isArray(value)) {
-    return value
-      .filter((item) => item !== undefined)
-      .map((item) => stripUndefinedDeep(item)) as unknown as T;
-  }
-  if (value !== null && typeof value === 'object') {
-    const result: Record<string, unknown> = {};
-    for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
-      if (val !== undefined) {
-        result[key] = stripUndefinedDeep(val);
-      }
-    }
-    return result as T;
-  }
-  return value;
-}
-
-function buildSectionChunks(
-  database: CmmsDatabase
-): Array<{
-  docId: string;
-  section: CmmsSectionKey;
-  chunkIndex: number;
-  totalChunks: number;
-  items: Record<string, unknown>[];
-  digest: string;
-}> {
-  const chunks: Array<{
-    docId: string;
-    section: CmmsSectionKey;
-    chunkIndex: number;
-    totalChunks: number;
-    items: Record<string, unknown>[];
-    digest: string;
-  }> = [];
-
-  for (const section of SECTION_KEYS) {
-    const rawArr = Array.isArray(database[section]) ? database[section] : [];
-    const cleanedArr = stripUndefinedDeep(rawArr) as unknown as Record<string, unknown>[];
-    const totalChunks = Math.max(1, Math.min(100, Math.ceil(cleanedArr.length / CHUNK_SIZE)));
-
-    for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex++) {
-      const slice = cleanedArr.slice(chunkIndex * CHUNK_SIZE, (chunkIndex + 1) * CHUNK_SIZE);
-      const docId = `${section}__${chunkIndex}`;
-      const digest = JSON.stringify({ section, chunkIndex, totalChunks, items: slice });
-      chunks.push({
-        docId,
-        section,
-        chunkIndex,
-        totalChunks,
-        items: slice,
-        digest,
-      });
-    }
-  }
-
-  return chunks;
-}
-
-class FirestoreCmmsAdapter implements CmmsStorageAdapter {
-  readonly providerName = 'firestore';
-  private knownDocDigests = new Map<string, string>();
-  private knownOwnerId: string | null = null;
-  private pendingSaves = 0;
+class ServerApiCmmsAdapter implements CmmsStorageAdapter {
+  readonly providerName = 'server-api';
   private saveQueue: Promise<void> = Promise.resolve();
-  private lastKnownUpdatedAtMs = 0;
-
-  hasPendingSaves(): boolean {
-    return this.pendingSaves > 0;
-  }
-
-  getLastKnownUpdatedAtMs(): number {
-    return this.lastKnownUpdatedAtMs;
-  }
-
-  private resetKnownCacheIfUserChanged(uid: string): void {
-    if (this.knownOwnerId !== uid) {
-      this.knownOwnerId = uid;
-      this.knownDocDigests.clear();
-    }
-  }
-
-  private async requireVerifiedUid(): Promise<string> {
-    const currentUser = auth.currentUser;
-    if (!currentUser) {
-      throw new Error('Sign in with Google before accessing CMMS data.');
-    }
-    await ensureUserProfile(currentUser);
-    return currentUser.uid;
-  }
-
-  private assembleFromChunkDocs(
-    docs: Array<{
-      id: string;
-      section?: unknown;
-      chunkIndex?: unknown;
-      items?: unknown;
-    }>
-  ): CmmsDatabase | null {
-    if (docs.length === 0) return null;
-
-    const grouped = new Map<
-      CmmsSectionKey,
-      Array<{ chunkIndex: number; items: unknown[] }>
-    >();
-
-    for (const d of docs) {
-      const sec = d.section as CmmsSectionKey;
-      if (!SECTION_KEYS.includes(sec)) continue;
-      const idx = typeof d.chunkIndex === 'number' ? d.chunkIndex : 0;
-      const items = Array.isArray(d.items) ? d.items : [];
-      const arr = grouped.get(sec) || [];
-      arr.push({ chunkIndex: idx, items });
-      grouped.set(sec, arr);
-    }
-
-    if (grouped.size === 0) return null;
-
-    const partial: Partial<CmmsDatabase> = {};
-    for (const section of SECTION_KEYS) {
-      const list = grouped.get(section);
-      if (!list) continue;
-      list.sort((a, b) => a.chunkIndex - b.chunkIndex);
-      const merged = list.flatMap((entry) => entry.items);
-      (partial as Record<string, unknown>)[section] = merged;
-    }
-
-    return normalizeDatabase(partial);
-  }
 
   async load(): Promise<CmmsDatabase> {
-    const currentUser = auth.currentUser;
-    if (!currentUser) {
-      const fallbackRaw = this.readLocalMirror() ?? structuredClone(SEED_DATABASE);
-      return normalizeDatabase(fallbackRaw);
-    }
-
-    const uid = await this.requireVerifiedUid();
-    this.resetKnownCacheIfUserChanged(uid);
-    const colPath = `users/${uid}/cmmsSections`;
-
-    try {
-      const q = query(collection(db, 'users', uid, 'cmmsSections'), where('ownerId', '==', uid));
-      const snap = await getDocs(q);
-      const chunkRecords: Array<{
-        id: string;
-        section?: unknown;
-        chunkIndex?: unknown;
-        totalChunks?: unknown;
-        items?: unknown;
-      }> = [];
-
-      this.knownDocDigests.clear();
-      snap.forEach((docSnap) => {
-        const data = docSnap.data();
-        const section = data.section as CmmsSectionKey;
-        const chunkIndex = typeof data.chunkIndex === 'number' ? data.chunkIndex : 0;
-        const totalChunks = typeof data.totalChunks === 'number' ? data.totalChunks : 1;
-        const items = Array.isArray(data.items) ? data.items : [];
-        this.knownDocDigests.set(
-          docSnap.id,
-          JSON.stringify({ section, chunkIndex, totalChunks, items })
-        );
-        chunkRecords.push({
-          id: docSnap.id,
-          section,
-          chunkIndex,
-          totalChunks,
-          items,
-        });
-      });
-
-      const assembled = this.assembleFromChunkDocs(chunkRecords);
-      if (assembled) {
-        this.lastKnownUpdatedAtMs = Date.now();
-        this.writeLocalMirror(assembled);
-        return assembled;
-      }
-
-      // First login for this user: initialize Firestore from local mirror or seed dataset
-      const initial = normalizeDatabase(this.readLocalMirror() ?? structuredClone(SEED_DATABASE));
-      await this.persistDatabaseChunks(uid, initial);
-      this.writeLocalMirror(initial);
-      return initial;
-    } catch (err) {
-      handleFirestoreError(err, OperationType.LIST, colPath);
-    }
-  }
-
-  private async persistDatabaseChunks(uid: string, payload: CmmsDatabase): Promise<void> {
-    this.resetKnownCacheIfUserChanged(uid);
-    const chunks = buildSectionChunks(payload);
-    const desiredIds = new Set(chunks.map((c) => c.docId));
-    const colPath = `users/${uid}/cmmsSections`;
-
-    const ops: Array<{
-      type: 'set' | 'update' | 'delete';
-      docId: string;
-      chunk?: (typeof chunks)[number];
-    }> = [];
-
-    for (const chunk of chunks) {
-      const existingDigest = this.knownDocDigests.get(chunk.docId);
-      if (existingDigest === chunk.digest) continue;
-      ops.push({
-        type: existingDigest !== undefined ? 'update' : 'set',
-        docId: chunk.docId,
-        chunk,
-      });
-    }
-
-    for (const oldId of Array.from(this.knownDocDigests.keys())) {
-      if (!desiredIds.has(oldId)) {
-        ops.push({ type: 'delete', docId: oldId });
-      }
-    }
-
-    if (ops.length === 0) return;
-
-    // Commit in batches of up to 400 operations
-    for (let i = 0; i < ops.length; i += 400) {
-      const slice = ops.slice(i, i + 400);
-      const batch = writeBatch(db);
-
-      for (const op of slice) {
-        const ref = doc(db, 'users', uid, 'cmmsSections', op.docId);
-        if (op.type === 'delete') {
-          batch.delete(ref);
-        } else if (op.type === 'update' && op.chunk) {
-          batch.update(ref, {
-            chunkIndex: op.chunk.chunkIndex,
-            totalChunks: op.chunk.totalChunks,
-            items: op.chunk.items,
-            updatedAt: serverTimestamp(),
-          });
-        } else if (op.type === 'set' && op.chunk) {
-          batch.set(ref, {
-            id: op.chunk.docId,
-            ownerId: uid,
-            section: op.chunk.section,
-            chunkIndex: op.chunk.chunkIndex,
-            totalChunks: op.chunk.totalChunks,
-            items: op.chunk.items,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
-        }
-      }
-
+    if (getAuthToken()) {
       try {
-        await batch.commit();
-        for (const op of slice) {
-          if (op.type === 'delete') {
-            this.knownDocDigests.delete(op.docId);
-          } else if (op.chunk) {
-            this.knownDocDigests.set(op.docId, op.chunk.digest);
-          }
+        const res = await authedApiFetch<{ database?: Partial<CmmsDatabase> }>(
+          '/api/cmms/state',
+          { method: 'GET' }
+        );
+        if (res.ok && res.data.database) {
+          const normalized = normalizeDatabase(res.data.database);
+          this.writeLocalMirror(normalized);
+          return normalized;
         }
-      } catch (err) {
-        handleFirestoreError(err, OperationType.WRITE, colPath);
+      } catch {
+        // fallback to local mirror below if backend is unreachable
       }
     }
 
-    this.lastKnownUpdatedAtMs = Date.now();
+    const fallbackRaw = this.readLocalMirror() ?? structuredClone(SEED_DATABASE);
+    return normalizeDatabase(fallbackRaw);
   }
 
   async save(database: CmmsDatabase): Promise<void> {
-    this.pendingSaves += 1;
     const runSave = async () => {
       const nowIso = new Date().toISOString();
       const payload: CmmsDatabase = {
@@ -331,9 +58,15 @@ class FirestoreCmmsAdapter implements CmmsStorageAdapter {
       };
       this.writeLocalMirror(payload);
 
-      if (!auth.currentUser) return;
-      const uid = await this.requireVerifiedUid();
-      await this.persistDatabaseChunks(uid, payload);
+      if (!getAuthToken()) return;
+      try {
+        await authedApiFetch<{ ok?: boolean }>('/api/cmms/state', {
+          method: 'PUT',
+          body: JSON.stringify({ database: payload }),
+        });
+      } catch {
+        // local mirror stays intact if offline
+      }
     };
 
     const nextInQueue = this.saveQueue.then(runSave, runSave);
@@ -341,80 +74,44 @@ class FirestoreCmmsAdapter implements CmmsStorageAdapter {
       () => undefined,
       () => undefined
     );
-
-    try {
-      await nextInQueue;
-    } finally {
-      this.pendingSaves = Math.max(0, this.pendingSaves - 1);
-    }
+    await nextInQueue;
   }
 
   async reset(): Promise<CmmsDatabase> {
     const fresh = normalizeDatabase(structuredClone(SEED_DATABASE));
     this.writeLocalMirror(fresh);
-    if (auth.currentUser) {
-      const uid = await this.requireVerifiedUid();
-      await this.persistDatabaseChunks(uid, fresh);
+    if (getAuthToken()) {
+      try {
+        const res = await authedApiFetch<{ database?: Partial<CmmsDatabase> }>(
+          '/api/cmms/reset',
+          { method: 'POST', body: '{}' }
+        );
+        if (res.ok && res.data.database) {
+          const serverFresh = normalizeDatabase(res.data.database);
+          this.writeLocalMirror(serverFresh);
+          return serverFresh;
+        }
+      } catch {
+        // return local fresh seed
+      }
     }
     return fresh;
   }
 
   subscribeSnapshot(onRemoteChange: (freshDb: CmmsDatabase) => void): () => void {
-    const currentUser = auth.currentUser;
-    if (!currentUser) return () => undefined;
-    const uid = currentUser.uid;
-    const colPath = `users/${uid}/cmmsSections`;
-
-    const q = query(collection(db, 'users', uid, 'cmmsSections'), where('ownerId', '==', uid));
-    let isInitial = true;
-
-    return onSnapshot(
-      q,
-      (snapshot) => {
-        if (isInitial) {
-          isInitial = false;
-          return;
-        }
-        if (this.hasPendingSaves() || snapshot.metadata.hasPendingWrites) {
-          return;
-        }
-        if (snapshot.empty) return;
-
-        const chunkRecords: Array<{
-          id: string;
-          section?: unknown;
-          chunkIndex?: unknown;
-          totalChunks?: unknown;
-          items?: unknown;
-        }> = [];
-
-        this.resetKnownCacheIfUserChanged(uid);
-        this.knownDocDigests.clear();
-
-        snapshot.forEach((docSnap) => {
-          const data = docSnap.data();
-          const section = data.section as CmmsSectionKey;
-          const chunkIndex = typeof data.chunkIndex === 'number' ? data.chunkIndex : 0;
-          const totalChunks = typeof data.totalChunks === 'number' ? data.totalChunks : 1;
-          const items = Array.isArray(data.items) ? data.items : [];
-          this.knownDocDigests.set(
-            docSnap.id,
-            JSON.stringify({ section, chunkIndex, totalChunks, items })
-          );
-          chunkRecords.push({ id: docSnap.id, section, chunkIndex, totalChunks, items });
-        });
-
-        const assembled = this.assembleFromChunkDocs(chunkRecords);
-        if (assembled) {
-          this.lastKnownUpdatedAtMs = Date.now();
-          this.writeLocalMirror(assembled);
-          onRemoteChange(assembled);
-        }
-      },
-      (error) => {
-        handleFirestoreError(error, OperationType.GET, colPath);
-      }
-    );
+    if (typeof window === 'undefined') return () => undefined;
+    const handleFocus = () => {
+      if (!getAuthToken()) return;
+      void this.load()
+        .then((fresh) => {
+          onRemoteChange(fresh);
+        })
+        .catch(() => undefined);
+    };
+    window.addEventListener('focus', handleFocus);
+    return () => {
+      window.removeEventListener('focus', handleFocus);
+    };
   }
 
   private readLocalMirror(): Partial<CmmsDatabase> | null {
@@ -481,7 +178,9 @@ export function normalizeDatabase(partial: Partial<CmmsDatabase>): CmmsDatabase 
   const rawTasks = Array.isArray(partial.maintenanceTasks)
     ? partial.maintenanceTasks
     : structuredClone(SEED_DATABASE.maintenanceTasks);
-  const rawRadio = Array.isArray(partial.radioEntries) ? partial.radioEntries : structuredClone(SEED_DATABASE.radioEntries);
+  const rawRadio = Array.isArray(partial.radioEntries)
+    ? partial.radioEntries
+    : structuredClone(SEED_DATABASE.radioEntries);
   const rawAuthDevices = Array.isArray(partial.wifiAuthorizedDevices)
     ? partial.wifiAuthorizedDevices
     : structuredClone(SEED_DATABASE.wifiAuthorizedDevices);
@@ -494,15 +193,28 @@ export function normalizeDatabase(partial: Partial<CmmsDatabase>): CmmsDatabase 
     updatedAt: typeof partial.updatedAt === 'string' ? partial.updatedAt : new Date().toISOString(),
     assets: Array.isArray(partial.assets) ? partial.assets : structuredClone(SEED_DATABASE.assets),
     maintenanceTasks: rawTasks.map(normalizeTask),
-    spareParts: Array.isArray(partial.spareParts) ? partial.spareParts : structuredClone(SEED_DATABASE.spareParts),
-    disposalItems: Array.isArray(partial.disposalItems) ? partial.disposalItems : structuredClone(SEED_DATABASE.disposalItems),
-    anydeskEntries: Array.isArray(partial.anydeskEntries) ? partial.anydeskEntries : structuredClone(SEED_DATABASE.anydeskEntries),
-    radioEntries: rawRadio.map((r) => r.personnelOrUnit === 'Mac / Francis / Shem' ? { ...r, personnelOrUnit: 'Mac / Francis / Vhon' } : r),
-    wifiAuthorizedDevices: rawAuthDevices.map((d) => d.employeeName === 'Shem Navarro' ? { ...d, employeeName: 'Vhon' } : d),
+    spareParts: Array.isArray(partial.spareParts)
+      ? partial.spareParts
+      : structuredClone(SEED_DATABASE.spareParts),
+    disposalItems: Array.isArray(partial.disposalItems)
+      ? partial.disposalItems
+      : structuredClone(SEED_DATABASE.disposalItems),
+    anydeskEntries: Array.isArray(partial.anydeskEntries)
+      ? partial.anydeskEntries
+      : structuredClone(SEED_DATABASE.anydeskEntries),
+    radioEntries: rawRadio.map((r) =>
+      r.personnelOrUnit === 'Mac / Francis / Shem'
+        ? { ...r, personnelOrUnit: 'Mac / Francis / Vhon' }
+        : r
+    ),
+    wifiAuthorizedDevices: rawAuthDevices.map((d) =>
+      d.employeeName === 'Shem Navarro' ? { ...d, employeeName: 'Vhon' } : d
+    ),
     wifiVouchers: rawVouchers,
-    helpdeskReports: Array.isArray(partial.helpdeskReports) && partial.helpdeskReports.length > 0
-      ? partial.helpdeskReports
-      : structuredClone(SEED_DATABASE.helpdeskReports),
+    helpdeskReports:
+      Array.isArray(partial.helpdeskReports) && partial.helpdeskReports.length > 0
+        ? partial.helpdeskReports
+        : structuredClone(SEED_DATABASE.helpdeskReports),
     helpdeskTickets: Array.isArray(partial.helpdeskTickets) ? partial.helpdeskTickets : [],
     googleSheetLinks: Array.isArray(partial.googleSheetLinks)
       ? normalizeGoogleSheetLinks(partial.googleSheetLinks)
@@ -540,7 +252,13 @@ function normalizeAssetBundles(raw: AssetBundle[]): AssetBundle[] {
     }));
 }
 
-const VALID_SHEET_MODULES = new Set<GoogleSheetTargetModule>(['helpdesk', 'maintenance', 'assets', 'comms', 'dashboard']);
+const VALID_SHEET_MODULES = new Set<GoogleSheetTargetModule>([
+  'helpdesk',
+  'maintenance',
+  'assets',
+  'comms',
+  'dashboard',
+]);
 
 function normalizeGoogleSheetLinks(raw: GoogleSheetLink[]): GoogleSheetLink[] {
   return raw
@@ -560,17 +278,17 @@ function normalizeGoogleSheetLinks(raw: GoogleSheetLink[]): GoogleSheetLink[] {
     });
 }
 
-const firestoreAdapter = new FirestoreCmmsAdapter();
-export const storageAdapter: CmmsStorageAdapter = firestoreAdapter;
+const serverApiAdapter = new ServerApiCmmsAdapter();
+export const storageAdapter: CmmsStorageAdapter = serverApiAdapter;
 
 export function notifyCmmsStateChanged(_updatedAt?: string): void {
-  // Firestore onSnapshot notifies across devices automatically
+  // Handled via server state persistence
 }
 
 export function subscribeCmmsStateSync(
   onRemoteChange: (freshDb: CmmsDatabase) => void
 ): () => void {
-  return firestoreAdapter.subscribeSnapshot(onRemoteChange);
+  return serverApiAdapter.subscribeSnapshot(onRemoteChange);
 }
 
 export function loadThemePreference(): 'light' | 'dark' {

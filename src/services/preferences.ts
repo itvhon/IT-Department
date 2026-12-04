@@ -1,14 +1,4 @@
-import {
-  doc,
-  getDoc,
-  serverTimestamp,
-  setDoc,
-  updateDoc,
-} from 'firebase/firestore';
-import { OperationType, auth, db, handleFirestoreError } from '../firebase';
-import { ensureUserProfile } from './auth';
-
-const PREF_DOC_ID = 'workspace';
+import { authedApiFetch, getAuthToken } from './auth';
 
 export interface WorkspacePreferences {
   theme: 'light' | 'dark';
@@ -34,80 +24,43 @@ function sanitizeOfficeLayout(
 }
 
 export async function loadWorkspacePreferences(): Promise<Partial<WorkspacePreferences> | null> {
-  const fbUser = auth.currentUser;
-  if (!fbUser) return null;
-  await ensureUserProfile(fbUser);
-  const path = `users/${fbUser.uid}/preferences/${PREF_DOC_ID}`;
+  if (!getAuthToken()) return null;
   try {
-    const snap = await getDoc(doc(db, 'users', fbUser.uid, 'preferences', PREF_DOC_ID));
-    if (!snap.exists()) return null;
-    const data = snap.data();
-    const theme = data.theme === 'dark' ? 'dark' : data.theme === 'light' ? 'light' : undefined;
+    const res = await authedApiFetch<{
+      preferences?: {
+        theme?: string;
+        officeLayout?: Record<string, { x: number; z: number }>;
+      } | null;
+    }>('/api/preferences', { method: 'GET' });
+    if (!res.ok || !res.data.preferences) return null;
+    const data = res.data.preferences;
+    const theme =
+      data.theme === 'dark' ? 'dark' : data.theme === 'light' ? 'light' : undefined;
     const officeLayout =
       data.officeLayout && typeof data.officeLayout === 'object'
-        ? sanitizeOfficeLayout(data.officeLayout as Record<string, { x: number; z: number }>)
+        ? sanitizeOfficeLayout(data.officeLayout)
         : undefined;
     return { theme, officeLayout };
-  } catch (err) {
-    handleFirestoreError(err, OperationType.GET, path);
+  } catch {
+    return null;
   }
 }
 
 export async function saveWorkspacePreferences(
   prefs: Partial<WorkspacePreferences>
 ): Promise<void> {
-  const fbUser = auth.currentUser;
-  if (!fbUser) return;
-  await ensureUserProfile(fbUser);
-  const path = `users/${fbUser.uid}/preferences/${PREF_DOC_ID}`;
-  const ref = doc(db, 'users', fbUser.uid, 'preferences', PREF_DOC_ID);
-
-  let existing: Record<string, unknown> | null = null;
+  if (!getAuthToken()) return;
   try {
-    const snap = await getDoc(ref);
-    if (snap.exists()) {
-      existing = snap.data();
-    }
-  } catch (err) {
-    handleFirestoreError(err, OperationType.GET, path);
-  }
-
-  const nextTheme: 'light' | 'dark' =
-    prefs.theme === 'dark' || prefs.theme === 'light'
-      ? prefs.theme
-      : existing?.theme === 'dark'
-      ? 'dark'
-      : 'light';
-
-  const nextLayout =
-    prefs.officeLayout !== undefined
-      ? sanitizeOfficeLayout(prefs.officeLayout)
-      : existing?.officeLayout && typeof existing.officeLayout === 'object'
-      ? sanitizeOfficeLayout(existing.officeLayout as Record<string, { x: number; z: number }>)
-      : {};
-
-  try {
-    if (existing) {
-      await updateDoc(ref, {
-        theme: nextTheme,
-        officeLayout: nextLayout,
-        updatedAt: serverTimestamp(),
-      });
-    } else {
-      await setDoc(ref, {
-        id: PREF_DOC_ID,
-        ownerId: fbUser.uid,
-        theme: nextTheme,
-        officeLayout: nextLayout,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    }
-  } catch (err) {
-    handleFirestoreError(
-      err,
-      existing ? OperationType.UPDATE : OperationType.CREATE,
-      path
-    );
+    await authedApiFetch('/api/preferences', {
+      method: 'PUT',
+      body: JSON.stringify({
+        ...(prefs.theme ? { theme: prefs.theme } : {}),
+        ...(prefs.officeLayout !== undefined
+          ? { officeLayout: sanitizeOfficeLayout(prefs.officeLayout) }
+          : {}),
+      }),
+    });
+  } catch {
+    // ignore background preference persistence failures
   }
 }
