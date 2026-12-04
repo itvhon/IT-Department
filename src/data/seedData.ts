@@ -1,9 +1,9 @@
-import {
+import type {
   AssetBundle,
   CmmsDatabase,
   GoogleSheetLink,
   MaintenanceChecklistItem,
-} from '../types/cmms';
+} from '../types/cmms.ts';
 
 export const BRANCHES = ['Conchu', 'Main', 'Bacoor', 'Amaya', 'Bulacan'] as const;
 export const CATEGORIES = ['Computer', 'Printer', 'Peripherals'] as const;
