@@ -3175,6 +3175,7 @@ async function startServer(): Promise<void> {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(__dirname, 'dist');
+    app.use('/IT-Department', express.static(distDir));
     app.use('/TRISTELLAR-IT', express.static(distDir));
     app.use(express.static(distDir));
     app.get('*', (_req: Request, res: Response) => {
