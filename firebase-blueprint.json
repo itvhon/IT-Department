@@ -1,0 +1,551 @@
+{
+  "entities": {
+    "AdminMarker": {
+      "title": "Admin Marker",
+      "description": "Server/console-managed marker document identifying an administrator UID.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 160
+        },
+        "grantedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "grantedAt"]
+    },
+    "UserProfile": {
+      "title": "User Profile",
+      "description": "Authenticated Google Sign-In operator profile stored under users/{userId}.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 160
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "photoURL": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "operatorName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "lastLoginAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "uid",
+        "email",
+        "displayName",
+        "photoURL",
+        "operatorName",
+        "lastLoginAt",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CmmsSectionChunk": {
+      "title": "CMMS Section Chunk",
+      "description": "Bounded native array chunk of a CMMS dataset section for a user workspace.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "section": {
+          "type": "string",
+          "maxLength": 40,
+          "enum": [
+            "assets",
+            "maintenanceTasks",
+            "spareParts",
+            "disposalItems",
+            "anydeskEntries",
+            "cctvEntries",
+            "radioEntries",
+            "wifiAuthorizedDevices",
+            "wifiVouchers",
+            "helpdeskReports",
+            "helpdeskTickets",
+            "googleSheetLinks",
+            "assetBundles"
+          ]
+        },
+        "chunkIndex": {
+          "type": "number"
+        },
+        "totalChunks": {
+          "type": "number"
+        },
+        "items": {
+          "type": "array"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "section",
+        "chunkIndex",
+        "totalChunks",
+        "items",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ItNote": {
+      "title": "IT Operational Note",
+      "description": "Pinned handover, runbook, incident, or config note saved in Firestore.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "content": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 8000
+        },
+        "category": {
+          "type": "string",
+          "maxLength": 32,
+          "enum": ["Handover", "Runbook", "Incident", "Maintenance", "Config"]
+        },
+        "branchLocation": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "assetCode": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "author": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "pinned": {
+          "type": "boolean"
+        },
+        "clientCreatedAt": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "clientUpdatedAt": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "title",
+        "content",
+        "category",
+        "branchLocation",
+        "assetCode",
+        "author",
+        "pinned",
+        "clientCreatedAt",
+        "clientUpdatedAt",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "TeamChatMessage": {
+      "title": "Team Chat Message",
+      "description": "IT team channel chat message stored in Firestore.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "channel": {
+          "type": "string",
+          "maxLength": 32,
+          "enum": [
+            "general-it",
+            "branch-support",
+            "maintenance-ops",
+            "parts-procurement"
+          ]
+        },
+        "sender": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "senderRole": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "content": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4000
+        },
+        "assetCode": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "branchLocation": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "clientCreatedAt": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "channel",
+        "sender",
+        "senderRole",
+        "content",
+        "assetCode",
+        "branchLocation",
+        "clientCreatedAt",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CmmsDelta": {
+      "title": "CMMS Delta Alert",
+      "description": "Detected CMMS operational delta alert persisted for triage.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "sourceKey": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "sourceTable": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "sourceId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "category": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "severity": {
+          "type": "string",
+          "maxLength": 16,
+          "enum": ["info", "warning", "critical"]
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "summary": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000
+        },
+        "status": {
+          "type": "string",
+          "maxLength": 24,
+          "enum": ["unacknowledged", "acknowledged", "resolved"]
+        },
+        "acknowledgedBy": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "acknowledgedAt": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "detectedAt": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "sourceKey",
+        "sourceTable",
+        "sourceId",
+        "category",
+        "severity",
+        "title",
+        "summary",
+        "status",
+        "acknowledgedBy",
+        "acknowledgedAt",
+        "detectedAt",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "MonitorState": {
+      "title": "Monitor State",
+      "description": "Delta Monitor watermark and last sync status document.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "lastCheckedAt": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "lastSyncStatus": {
+          "type": "string",
+          "maxLength": 24,
+          "enum": ["ok", "no_deltas", "error"]
+        },
+        "lastDeltaCount": {
+          "type": "number"
+        },
+        "lastError": {
+          "type": "string",
+          "maxLength": 600
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "lastCheckedAt",
+        "lastSyncStatus",
+        "lastDeltaCount",
+        "lastError",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "UserPreference": {
+      "title": "User Workspace Preference",
+      "description": "User UI preferences including theme and 3D office layout positions.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "theme": {
+          "type": "string",
+          "maxLength": 16,
+          "enum": ["light", "dark"]
+        },
+        "officeLayout": {
+          "type": "object"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "theme",
+        "officeLayout",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/admins/{adminUid}": {
+      "schema": {
+        "$ref": "#/entities/AdminMarker"
+      },
+      "description": "Read-only admin marker documents."
+    },
+    "/users/{userId}": {
+      "schema": {
+        "$ref": "#/entities/UserProfile"
+      },
+      "description": "User account profiles authenticated with Google Sign-In."
+    },
+    "/users/{userId}/cmmsSections/{sectionId}": {
+      "schema": {
+        "$ref": "#/entities/CmmsSectionChunk"
+      },
+      "description": "Sharded CMMS data sections belonging to the signed-in user."
+    },
+    "/users/{userId}/itNotes/{noteId}": {
+      "schema": {
+        "$ref": "#/entities/ItNote"
+      },
+      "description": "IT handover and operational notes belonging to the signed-in user."
+    },
+    "/users/{userId}/teamMessages/{messageId}": {
+      "schema": {
+        "$ref": "#/entities/TeamChatMessage"
+      },
+      "description": "Team chat messages belonging to the signed-in user."
+    },
+    "/users/{userId}/deltas/{deltaId}": {
+      "schema": {
+        "$ref": "#/entities/CmmsDelta"
+      },
+      "description": "CMMS delta monitor alerts belonging to the signed-in user."
+    },
+    "/users/{userId}/monitorState/{stateId}": {
+      "schema": {
+        "$ref": "#/entities/MonitorState"
+      },
+      "description": "Delta monitor watermark and sync state belonging to the signed-in user."
+    },
+    "/users/{userId}/preferences/{prefId}": {
+      "schema": {
+        "$ref": "#/entities/UserPreference"
+      },
+      "description": "User workspace preferences and 3D office layout positions."
+    }
+  }
+}

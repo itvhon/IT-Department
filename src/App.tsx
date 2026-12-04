@@ -1,0 +1,2186 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  LayoutDashboard,
+  Server,
+  ClipboardCheck,
+  PackageSearch,
+  RadioTower,
+  PanelLeftClose,
+  PanelLeftOpen,
+  Search,
+  Sun,
+  Moon,
+  DatabaseBackup,
+  Menu,
+  X,
+  ArrowRight,
+  MessageSquareText,
+  LogOut,
+  Headset,
+  BellRing,
+  Bot,
+  CalendarDays,
+  ShieldCheck,
+  Eye,
+  EyeOff,
+} from 'lucide-react';
+import {
+  ActiveModule,
+  AgentChatId,
+  AnyDeskEntry,
+  Asset,
+  AssetBundle,
+  CmmsDatabase,
+  CmmsDelta,
+  DeltaStatus,
+  DisposalKeepItem,
+  GlobalSearchResult,
+  GoogleSheetLink,
+  GoogleSheetTargetModule,
+  ItNote,
+  MaintenanceResetPayload,
+  MaintenanceTask,
+  MonitorState,
+  OnlinePresenceUser,
+  RadioEntry,
+  SparePartRequest,
+  TeamChatMessage,
+  WifiAuthorizedDevice,
+  WifiVoucher,
+  WifiVoucherSubmission,
+} from './types/cmms';
+import {
+  DEFAULT_CHECKLIST,
+  DEFAULT_GOOGLE_SHEET_LINKS,
+  SEED_DATABASE,
+} from './data/seedData';
+import { generateUid } from './utils/csv';
+import { fetchSeedHelpdeskTickets } from './utils/helpdeskTickets';
+import { fetchSeedWifiVouchers, mergeWifiVouchers } from './utils/wifiVouchers';
+import { decodeBundleFromQueryParam } from './utils/assetBundles';
+import {
+  loadThemePreference,
+  normalizeDatabase,
+  saveThemePreference,
+  storageAdapter,
+  subscribeCmmsStateSync,
+} from './services/storageAdapter';
+import {
+  getOrCreateClientId,
+  mergeChatMessage,
+  mergeItNote,
+  teamSocket,
+} from './services/teamSocket';
+import { ExecutiveDashboard } from './components/modules/ExecutiveDashboard';
+import { AssetRegistryModule } from './components/modules/AssetRegistryModule';
+import { PreventiveMaintenanceModule } from './components/modules/PreventiveMaintenanceModule';
+import { PartsDisposalModule } from './components/modules/PartsDisposalModule';
+import {
+  CommsDirectoryModule,
+  CommsSubTab,
+} from './components/modules/CommsDirectoryModule';
+import { TeamNotesModule } from './components/modules/TeamNotesModule';
+import { HelpdeskReportModule } from './components/modules/HelpdeskReportModule';
+import { OperationsCalendarModule } from './components/modules/OperationsCalendarModule';
+import { BackupRestoreModal } from './components/modals/BackupRestoreModal';
+import { DeltaAlertModal } from './components/modals/DeltaAlertModal';
+import { GoogleSheetLinkModal } from './components/modals/GoogleSheetLinkModal';
+import { AgentChatModal } from './components/modals/AgentChatModal';
+import { ApprovedEmailsModal } from './components/modals/ApprovedEmailsModal';
+import { DeltaStationBoard } from './components/monitor/DeltaStationBoard';
+import { ScannedBundlePage } from './components/bundles/ScannedBundlePage';
+import { VoucherRegistrationPage } from './components/vouchers/VoucherRegistrationPage';
+import { LoginScreen } from './components/auth/LoginScreen';
+import {
+  AuthUser,
+  clearAuthRejectionNotice,
+  signOutOperator,
+  subscribeAuthState,
+} from './services/auth';
+import { registerAgentLiveContext } from './services/agentChat';
+import {
+  loadWorkspacePreferences,
+  saveWorkspacePreferences,
+} from './services/preferences';
+import { saveOfficeLayout } from './components/monitor/office3dConfig';
+import {
+  MONITOR_STATIONS,
+  acknowledgeManyDeltas,
+  fetchMonitorState,
+  fetchRecentDeltas,
+  mergeCmmsDeltaLists,
+  saveDeltasToFirestore,
+  saveMonitorStateToFirestore,
+  subscribeCmmsDeltas,
+  subscribeMonitorState,
+  triggerMonitorSync,
+  updateDeltaStatus,
+} from './services/deltaMonitor';
+import {
+  applyVoucherSubmissions,
+  deleteRemoteVoucherSubmission,
+  fetchRemoteVoucherSubmissions,
+  isVoucherFormRoute,
+  mergeVoucherSubmissionLists,
+  readLocalVoucherSubmissions,
+  subscribeVoucherSubmissions,
+} from './services/voucherSubmissions';
+
+interface NavItem {
+  id: ActiveModule;
+  label: string;
+  icon: React.ReactNode;
+}
+
+const NAV_ITEMS: NavItem[] = [
+  {
+    id: 'office',
+    label: 'AI Office',
+    icon: <Bot className="w-4 h-4 shrink-0" />,
+  },
+  {
+    id: 'dashboard',
+    label: 'Dashboard',
+    icon: <LayoutDashboard className="w-4 h-4 shrink-0" />,
+  },
+  {
+    id: 'assets',
+    label: 'Asset Registry',
+    icon: <Server className="w-4 h-4 shrink-0" />,
+  },
+  {
+    id: 'maintenance',
+    label: 'Preventive Maint.',
+    icon: <ClipboardCheck className="w-4 h-4 shrink-0" />,
+  },
+  {
+    id: 'calendar',
+    label: 'Operations Calendar',
+    icon: <CalendarDays className="w-4 h-4 shrink-0" />,
+  },
+  {
+    id: 'parts',
+    label: 'Parts & Disposal',
+    icon: <PackageSearch className="w-4 h-4 shrink-0" />,
+  },
+  {
+    id: 'comms',
+    label: 'IT Comms Hub',
+    icon: <RadioTower className="w-4 h-4 shrink-0" />,
+  },
+  {
+    id: 'helpdesk',
+    label: 'Helpdesk Report',
+    icon: <Headset className="w-4 h-4 shrink-0" />,
+  },
+  {
+    id: 'team',
+    label: 'Team Chat & Notes',
+    icon: <MessageSquareText className="w-4 h-4 shrink-0" />,
+  },
+];
+
+export default function App() {
+  const [db, setDb] = useState<CmmsDatabase>(() => structuredClone(SEED_DATABASE));
+  const [isLoaded, setIsLoaded] = useState(false);
+
+  const [theme, setTheme] = useState<'light' | 'dark'>(() => loadThemePreference());
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+
+  const [activeModule, setActiveModule] = useState<ActiveModule>('office');
+  const [showOtherData, setShowOtherData] = useState(false);
+  const [commsSubTab, setCommsSubTab] = useState<CommsSubTab>('anydesk');
+  const [assetViewMode, setAssetViewMode] = useState<
+    'inventory' | 'schedule' | 'bundles'
+  >('inventory');
+  const [assetBranchJump, setAssetBranchJump] = useState<string>('ALL');
+  const [pmSearchJump, setPmSearchJump] = useState<string>('');
+  const [pmPresetScheduleDate, setPmPresetScheduleDate] = useState<string | null>(null);
+
+  const [globalQuery, setGlobalQuery] = useState('');
+  const [searchFocused, setSearchFocused] = useState(false);
+  const searchWrapperRef = useRef<HTMLDivElement | null>(null);
+
+  const [authUser, setAuthUser] = useState<AuthUser | null>(null);
+  const [authReady, setAuthReady] = useState(false);
+  const [authRejectionMsg, setAuthRejectionMsg] = useState('');
+  const [backupModalOpen, setBackupModalOpen] = useState(false);
+  const [approvedEmailsModalOpen, setApprovedEmailsModalOpen] = useState(false);
+  const [sheetModalOpen, setSheetModalOpen] = useState(false);
+  const [editingSheetLink, setEditingSheetLink] = useState<GoogleSheetLink | null>(null);
+  const [sheetDefaultTarget, setSheetDefaultTarget] =
+    useState<GoogleSheetTargetModule>('dashboard');
+
+  const [scannedRoute, setScannedRoute] = useState<{
+    active: boolean;
+    bundle: AssetBundle | null;
+    error?: string;
+  }>(() => {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const rawBundle = params.get('bundle');
+      if (rawBundle !== null) {
+        const decoded = decodeBundleFromQueryParam(rawBundle);
+        return { active: true, bundle: decoded.bundle, error: decoded.error };
+      }
+    } catch {
+      // ignore URL parsing errors
+    }
+    return { active: false, bundle: null };
+  });
+  const [voucherFormRoute] = useState<boolean>(() => isVoucherFormRoute());
+  const [previewBundle, setPreviewBundle] = useState<AssetBundle | null>(null);
+  const [voucherSubmissions, setVoucherSubmissions] = useState<WifiVoucherSubmission[]>(
+    () => readLocalVoucherSubmissions()
+  );
+
+  // Real-time Team Chat & IT Notes state (WebSocket + Presence)
+  const [teamMessages, setTeamMessages] = useState<TeamChatMessage[]>([]);
+  const [itNotes, setItNotes] = useState<ItNote[]>([]);
+  const [onlineUsers, setOnlineUsers] = useState<OnlinePresenceUser[]>([]);
+  const [unreadChatCount, setUnreadChatCount] = useState(0);
+  const clientIdRef = useRef<string>(getOrCreateClientId());
+  const activeModuleRef = useRef<ActiveModule>(activeModule);
+  const operatorNameRef = useRef<string>(authUser?.displayName || '');
+
+  // Delta Monitor alerts state (live WebSocket updates for cmms_deltas + monitor_state)
+  const [cmmsDeltas, setCmmsDeltas] = useState<CmmsDelta[]>([]);
+  const [monitorState, setMonitorState] = useState<MonitorState | null>(null);
+  const [selectedDeltaStationId, setSelectedDeltaStationId] = useState<string | null>(null);
+  const [deltaModalOpen, setDeltaModalOpen] = useState(false);
+  const [deltaSyncing, setDeltaSyncing] = useState(false);
+  const [deltaSyncNotice, setDeltaSyncNotice] = useState<string | null>(null);
+  const [deltaSyncError, setDeltaSyncError] = useState<string | null>(null);
+  const [deltaUpdatingIds, setDeltaUpdatingIds] = useState<string[]>([]);
+  const seenPopupDeltaIdsRef = useRef<Set<string>>(new Set());
+
+  const [agentChatModalOpen, setAgentChatModalOpen] = useState(false);
+  const [selectedChatAgentId, setSelectedChatAgentId] = useState<AgentChatId>('all');
+
+  const openAgentChat = (agentId?: string | null) => {
+    const validIds = new Set<AgentChatId>([
+      'all',
+      'assets-fleet',
+      'preventive-maint',
+      'helpdesk-triage',
+      'parts-disposal',
+      'wifi-portal',
+      'comms-handover',
+    ]);
+    const normalized = (agentId || 'all') as AgentChatId;
+    setSelectedChatAgentId(validIds.has(normalized) ? normalized : 'all');
+    setAgentChatModalOpen(true);
+  };
+
+  useEffect(() => {
+    return subscribeAuthState((user, ready, rejectionReason) => {
+      setAuthUser(user);
+      setAuthReady(ready);
+      if (user) {
+        setAuthRejectionMsg('');
+      } else {
+        setIsLoaded(false);
+        setApprovedEmailsModalOpen(false);
+        if (rejectionReason) {
+          setAuthRejectionMsg(rejectionReason);
+        }
+      }
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!authUser || voucherFormRoute) return;
+    let cancelled = false;
+    loadWorkspacePreferences()
+      .then((prefs) => {
+        if (cancelled || !prefs) return;
+        if (prefs.theme === 'light' || prefs.theme === 'dark') {
+          setTheme(prefs.theme);
+        }
+        if (prefs.officeLayout && Object.keys(prefs.officeLayout).length > 0) {
+          saveOfficeLayout(prefs.officeLayout, false);
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [authUser, voucherFormRoute]);
+
+  useEffect(() => {
+    operatorNameRef.current = authUser?.displayName || '';
+  }, [authUser]);
+
+  useEffect(() => {
+    if (!authUser || voucherFormRoute) return;
+    return registerAgentLiveContext(
+      () => ({
+        cmmsSnapshot: db,
+        itNotes,
+        cmmsDeltas,
+        monitorState,
+      }),
+      (mutations) => {
+        if (mutations.updatedCmms) {
+          const normalized = normalizeDatabase(mutations.updatedCmms);
+          updateDb(() => normalized);
+        }
+        if (mutations.createdNotes && mutations.createdNotes.length > 0) {
+          for (const note of mutations.createdNotes) {
+            setItNotes((prev) => mergeItNote(prev, note));
+            teamSocket.upsertNote(note);
+          }
+        }
+        if (mutations.updatedDeltas && mutations.updatedDeltas.length > 0) {
+          setCmmsDeltas((prev) => mergeCmmsDeltaLists(prev, mutations.updatedDeltas!));
+          void saveDeltasToFirestore(mutations.updatedDeltas).catch(() => undefined);
+        }
+        if (mutations.updatedMonitorState) {
+          setMonitorState(mutations.updatedMonitorState);
+          void saveMonitorStateToFirestore(mutations.updatedMonitorState).catch(() => undefined);
+        }
+      }
+    );
+  }, [authUser, voucherFormRoute, db, itNotes, cmmsDeltas, monitorState]);
+
+  useEffect(() => {
+    activeModuleRef.current = activeModule;
+    if (activeModule === 'team') {
+      setUnreadChatCount(0);
+    }
+  }, [activeModule]);
+
+  const [reloadingHelpdeskLog, setReloadingHelpdeskLog] = useState(false);
+  const [reloadingVouchers, setReloadingVouchers] = useState(false);
+  const shouldPersistDbRef = useRef(false);
+  const remoteLoadedDbRef = useRef<CmmsDatabase | null>(null);
+
+  const HELPDESK_SEED_KEY = 'tristellar_helpdesk_tickets_seeded_v5';
+  const WIFI_VOUCHER_SEED_KEY = 'tristellar_wifi_vouchers_seeded_v2';
+
+  const handleReloadInitialVouchers = async () => {
+    setReloadingVouchers(true);
+    try {
+      const [seededVouchers, remoteSubs] = await Promise.all([
+        fetchSeedWifiVouchers(),
+        fetchRemoteVoucherSubmissions(),
+      ]);
+      const allSubs = mergeVoucherSubmissionLists(
+        remoteSubs,
+        readLocalVoucherSubmissions()
+      );
+      setVoucherSubmissions(allSubs);
+      if (seededVouchers.length > 0 || allSubs.length > 0) {
+        updateDb((prev) => {
+          const mergedSeed =
+            seededVouchers.length > 0
+              ? mergeWifiVouchers(prev.wifiVouchers, seededVouchers)
+              : prev.wifiVouchers;
+          const applied = applyVoucherSubmissions(mergedSeed, allSubs);
+          return {
+            ...prev,
+            wifiVouchers: applied.vouchers,
+          };
+        });
+        try {
+          window.localStorage.setItem(WIFI_VOUCHER_SEED_KEY, '1');
+        } catch {
+          // ignore storage errors
+        }
+      }
+    } catch {
+      // ignore fetch errors if offline
+    } finally {
+      setReloadingVouchers(false);
+    }
+  };
+
+  const handleReloadInitialHelpdeskLog = async () => {
+    setReloadingHelpdeskLog(true);
+    try {
+      const seededTickets = await fetchSeedHelpdeskTickets();
+      if (seededTickets.length > 0) {
+        const seed2026Report = SEED_DATABASE.helpdeskReports.find((r) => r.year === 2026);
+        updateDb((prev) => ({
+          ...prev,
+          helpdeskTickets: seededTickets,
+          helpdeskReports: seed2026Report
+            ? prev.helpdeskReports.map((r) => (r.year === 2026 ? seed2026Report : r))
+            : prev.helpdeskReports,
+        }));
+        try {
+          window.localStorage.setItem(HELPDESK_SEED_KEY, '1');
+        } catch {
+          // ignore storage errors
+        }
+      }
+    } catch {
+      // ignore fetch errors if offline
+    } finally {
+      setReloadingHelpdeskLog(false);
+    }
+  };
+
+  // Load persisted CMMS data once authenticated and hydrate 2026 Helpdesk Ticket Log + Portal Vouchers if needed
+  useEffect(() => {
+    if (!authUser || voucherFormRoute) return;
+    let cancelled = false;
+
+    storageAdapter
+      .load()
+      .then(async (loaded) => {
+        if (cancelled) return;
+        setDb(loaded);
+        setIsLoaded(true);
+
+        let alreadySeededV5 = false;
+        try {
+          alreadySeededV5 = window.localStorage.getItem(HELPDESK_SEED_KEY) === '1';
+        } catch {
+          alreadySeededV5 = false;
+        }
+
+        let alreadySeededVouchersV1 = false;
+        try {
+          alreadySeededVouchersV1 =
+            window.localStorage.getItem(WIFI_VOUCHER_SEED_KEY) === '1';
+        } catch {
+          alreadySeededVouchersV1 = false;
+        }
+
+        const existingCount = loaded.helpdeskTickets?.length ?? 0;
+        if (existingCount === 0 || (!alreadySeededV5 && existingCount <= 1440)) {
+          try {
+            const seededTickets = await fetchSeedHelpdeskTickets();
+            if (!cancelled && seededTickets.length > 0) {
+              const seed2026Report = SEED_DATABASE.helpdeskReports.find(
+                (r) => r.year === 2026
+              );
+              updateDb((prev) => {
+                const existingNos = new Set(prev.helpdeskTickets.map((t) => t.ticketNo));
+                const nextTickets =
+                  prev.helpdeskTickets.length <= 1415
+                    ? seededTickets
+                    : [
+                        ...prev.helpdeskTickets,
+                        ...seededTickets.filter((t) => !existingNos.has(t.ticketNo)),
+                      ];
+                return {
+                  ...prev,
+                  helpdeskTickets: nextTickets,
+                  helpdeskReports: seed2026Report
+                    ? prev.helpdeskReports.map((r) =>
+                        r.year === 2026 ? seed2026Report : r
+                      )
+                    : prev.helpdeskReports,
+                };
+              });
+              try {
+                window.localStorage.setItem(HELPDESK_SEED_KEY, '1');
+              } catch {
+                // ignore
+              }
+            }
+          } catch {
+            // ignore if asset unavailable
+          }
+        }
+
+        const existingVoucherCount = loaded.wifiVouchers?.length ?? 0;
+        if (existingVoucherCount === 0 || !alreadySeededVouchersV1) {
+          try {
+            const seededVouchers = await fetchSeedWifiVouchers();
+            if (!cancelled && seededVouchers.length > 0) {
+              updateDb((prev) => ({
+                ...prev,
+                wifiVouchers: mergeWifiVouchers(prev.wifiVouchers, seededVouchers),
+              }));
+              try {
+                window.localStorage.setItem(WIFI_VOUCHER_SEED_KEY, '1');
+              } catch {
+                // ignore
+              }
+            }
+          } catch {
+            // ignore if asset unavailable
+          }
+        }
+
+        // Sync any public Ruijie voucher registration submissions (remote + local queue)
+        try {
+          const remoteSubs = await fetchRemoteVoucherSubmissions();
+          const allSubs = mergeVoucherSubmissionLists(
+            remoteSubs,
+            readLocalVoucherSubmissions()
+          );
+          if (!cancelled) {
+            setVoucherSubmissions(allSubs);
+          }
+          if (!cancelled && allSubs.length > 0) {
+            updateDb((prev) => {
+              const applied = applyVoucherSubmissions(prev.wifiVouchers, allSubs);
+              if (!applied.changed) return prev;
+              return {
+                ...prev,
+                wifiVouchers: applied.vouchers,
+              };
+            });
+          }
+        } catch {
+          // ignore if submissions table is not yet created
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setIsLoaded(true);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [authUser, voucherFormRoute]);
+
+  // Listen for live Ruijie voucher registrations while signed into CMMS
+  useEffect(() => {
+    if (!authUser || voucherFormRoute) return;
+    return subscribeVoucherSubmissions((submission) => {
+      setVoucherSubmissions((prev) => mergeVoucherSubmissionLists([submission], prev));
+      updateDb((prev) => {
+        const applied = applyVoucherSubmissions(prev.wifiVouchers, [submission]);
+        if (!applied.changed) return prev;
+        return {
+          ...prev,
+          wifiVouchers: applied.vouchers,
+        };
+      });
+    });
+  }, [authUser, voucherFormRoute]);
+
+  // Live cross-tab & cross-device CMMS state sync (WebSocket push, BroadcastChannel, focus & polling)
+  useEffect(() => {
+    if (!authUser || voucherFormRoute) return;
+    return subscribeCmmsStateSync((freshDb) => {
+      remoteLoadedDbRef.current = freshDb;
+      setDb(freshDb);
+    });
+  }, [authUser, voucherFormRoute]);
+
+  // Load recent unacknowledged deltas & monitor_state on mount + subscribe to INSERT/UPDATE Realtime
+  useEffect(() => {
+    if (!authUser || voucherFormRoute) {
+      setCmmsDeltas([]);
+      setMonitorState(null);
+      setSelectedDeltaStationId(null);
+      seenPopupDeltaIdsRef.current.clear();
+      return;
+    }
+
+    let cancelled = false;
+
+    const markUnseenAndAutoOpen = (items: CmmsDelta[]) => {
+      let hasNewUnacknowledged = false;
+      for (const item of items) {
+        if (item.status === 'unacknowledged' && !seenPopupDeltaIdsRef.current.has(item.id)) {
+          seenPopupDeltaIdsRef.current.add(item.id);
+          hasNewUnacknowledged = true;
+        }
+      }
+      if (hasNewUnacknowledged) {
+        setDeltaModalOpen(true);
+      }
+    };
+
+    fetchRecentDeltas(100)
+      .then((initial) => {
+        if (cancelled) return;
+        setCmmsDeltas((prev) => mergeCmmsDeltaLists(prev, initial));
+        markUnseenAndAutoOpen(initial);
+      })
+      .catch(() => undefined);
+
+    fetchMonitorState()
+      .then((state) => {
+        if (!cancelled && state) {
+          setMonitorState(state);
+        }
+      })
+      .catch(() => undefined);
+
+    const unsubscribeDeltas = subscribeCmmsDeltas({
+      onInsert: (delta) => {
+        if (cancelled) return;
+        setCmmsDeltas((prev) => mergeCmmsDeltaLists(prev, [delta]));
+        markUnseenAndAutoOpen([delta]);
+      },
+      onUpdate: (delta) => {
+        if (cancelled) return;
+        setCmmsDeltas((prev) => mergeCmmsDeltaLists(prev, [delta]));
+      },
+    });
+
+    const unsubscribeMonitor = subscribeMonitorState((nextState) => {
+      if (!cancelled) {
+        setMonitorState(nextState);
+      }
+    });
+
+    return () => {
+      cancelled = true;
+      unsubscribeDeltas();
+      unsubscribeMonitor();
+    };
+  }, [authUser, voucherFormRoute]);
+
+  const unacknowledgedDeltaCount = useMemo(
+    () => cmmsDeltas.filter((d) => d.status === 'unacknowledged').length,
+    [cmmsDeltas]
+  );
+
+  const handleTriggerDeltaSync = async () => {
+    setDeltaSyncing(true);
+    setDeltaSyncNotice(null);
+    setDeltaSyncError(null);
+    try {
+      const result = await triggerMonitorSync({
+        cmmsSnapshot: db,
+        itNotes,
+        monitorState,
+      });
+      if (Array.isArray(result.deltas) && result.deltas.length > 0) {
+        setCmmsDeltas((prev) => mergeCmmsDeltaLists(prev, result.deltas!));
+      }
+      if (result.monitorState) {
+        setMonitorState(result.monitorState);
+      }
+      if (result.upserted > 0 || !result.skippedGemini) {
+        setDeltaSyncNotice(
+          result.message ||
+            `Detected ${result.deltasFound} change(s) and updated ${result.upserted} delta alert(s).`
+        );
+      } else {
+        setDeltaSyncNotice(
+          result.message || 'No new or updated CMMS records since last check.'
+        );
+      }
+    } catch (err) {
+      setDeltaSyncError(
+        err instanceof Error ? err.message : 'Unable to run Delta Monitor sync.'
+      );
+    } finally {
+      setDeltaSyncing(false);
+    }
+  };
+
+  const handleUpdateDeltaStatus = async (id: string, status: DeltaStatus) => {
+    setDeltaUpdatingIds((prev) => [...prev, id]);
+    setDeltaSyncError(null);
+    try {
+      const updated = await updateDeltaStatus(
+        id,
+        status,
+        authUser?.displayName || 'IT Operator'
+      );
+      if (updated) {
+        setCmmsDeltas((prev) => mergeCmmsDeltaLists(prev, [updated]));
+      }
+    } catch (err) {
+      setDeltaSyncError(
+        err instanceof Error ? err.message : 'Failed to update alert status.'
+      );
+    } finally {
+      setDeltaUpdatingIds((prev) => prev.filter((itemId) => itemId !== id));
+    }
+  };
+
+  const handleAcknowledgeAllDeltas = async (stationId?: string | null) => {
+    const stationDef = stationId
+      ? MONITOR_STATIONS.find((s) => s.id === stationId) || null
+      : null;
+    const allowedTables = stationDef ? new Set(stationDef.sourceTables) : null;
+
+    const targetIds = cmmsDeltas
+      .filter(
+        (d) =>
+          d.status === 'unacknowledged' &&
+          (!allowedTables || allowedTables.has(d.sourceTable))
+      )
+      .map((d) => d.id);
+    if (targetIds.length === 0) return;
+
+    setDeltaUpdatingIds((prev) => Array.from(new Set([...prev, ...targetIds])));
+    setDeltaSyncError(null);
+    const operatorName = authUser?.displayName || 'IT Operator';
+    try {
+      await acknowledgeManyDeltas(targetIds, 'acknowledged', operatorName);
+      const nowIso = new Date().toISOString();
+      setCmmsDeltas((prev) =>
+        prev.map((item) =>
+          targetIds.includes(item.id)
+            ? {
+                ...item,
+                status: 'acknowledged',
+                acknowledgedBy: operatorName,
+                acknowledgedAt: nowIso,
+                updatedAt: nowIso,
+              }
+            : item
+        )
+      );
+    } catch (err) {
+      setDeltaSyncError(
+        err instanceof Error ? err.message : 'Failed to acknowledge alerts.'
+      );
+    } finally {
+      setDeltaUpdatingIds((prev) => prev.filter((id) => !targetIds.includes(id)));
+    }
+  };
+
+  // Initial Team Chat/Notes load + WebSocket subscription & Presence when signed in
+  useEffect(() => {
+    if (!authUser || voucherFormRoute) {
+      teamSocket.disconnect();
+      setOnlineUsers([]);
+      return;
+    }
+
+    setOnlineUsers([
+      {
+        clientId: clientIdRef.current,
+        userName: authUser.displayName,
+        role: authUser.role || 'IT Support',
+      },
+    ]);
+
+    const unsubEvents = teamSocket.onEvent((event) => {
+      if (event.type === 'team:init') {
+        setTeamMessages(event.messages);
+        setItNotes(event.notes);
+        if (event.onlineUsers) {
+          setOnlineUsers(event.onlineUsers);
+        }
+      } else if (event.type === 'presence:update') {
+        setOnlineUsers(event.onlineUsers);
+      } else if (event.type === 'chat:created') {
+        setTeamMessages((prev) => mergeChatMessage(prev, event.message));
+        if (
+          activeModuleRef.current !== 'team' &&
+          event.message.sender.toLowerCase() !==
+            operatorNameRef.current.trim().toLowerCase()
+        ) {
+          setUnreadChatCount((c) => c + 1);
+        }
+      } else if (event.type === 'chat:deleted') {
+        setTeamMessages((prev) => prev.filter((m) => m.id !== event.id));
+      } else if (event.type === 'note:upserted') {
+        setItNotes((prev) => mergeItNote(prev, event.note));
+      } else if (event.type === 'note:deleted') {
+        setItNotes((prev) => prev.filter((n) => n.id !== event.id));
+      }
+    });
+
+    teamSocket.connect({
+      clientId: clientIdRef.current,
+      userName: authUser.displayName,
+      role: authUser.role || 'IT Support',
+    });
+
+    return () => {
+      unsubEvents();
+      teamSocket.disconnect();
+    };
+  }, [authUser]);
+
+  // Sync theme class on <html>
+  useEffect(() => {
+    const root = document.documentElement;
+    if (theme === 'dark') {
+      root.classList.add('dark');
+    } else {
+      root.classList.remove('dark');
+    }
+    saveThemePreference(theme);
+    if (authUser) {
+      void saveWorkspacePreferences({ theme }).catch(() => undefined);
+    }
+  }, [theme, authUser]);
+
+  // Close global search dropdown on outside click
+  useEffect(() => {
+    const handleClickOutside = (e: MouseEvent) => {
+      if (
+        searchWrapperRef.current &&
+        !searchWrapperRef.current.contains(e.target as Node)
+      ) {
+        setSearchFocused(false);
+      }
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => document.removeEventListener('mousedown', handleClickOutside);
+  }, []);
+
+  const updateDb = (updater: (prev: CmmsDatabase) => CmmsDatabase) => {
+    shouldPersistDbRef.current = true;
+    setDb((prev) => updater(prev));
+  };
+
+  useEffect(() => {
+    if (!isLoaded || !shouldPersistDbRef.current) return;
+    shouldPersistDbRef.current = false;
+    if (remoteLoadedDbRef.current === db) return;
+    storageAdapter.save(db).catch((err) => {
+      console.error('Failed to persist CMMS update:', err);
+    });
+  }, [db, isLoaded]);
+
+  // Global live search across all modules
+  const globalResults = useMemo<GlobalSearchResult[]>(() => {
+    const q = globalQuery.trim().toLowerCase();
+    if (!q) return [];
+    const results: GlobalSearchResult[] = [];
+
+    for (const a of db.assets) {
+      if (
+        a.equipmentName.toLowerCase().includes(q) ||
+        a.assetCode.toLowerCase().includes(q) ||
+        a.serialNumber.toLowerCase().includes(q) ||
+        a.assignedTo.toLowerCase().includes(q) ||
+        a.branchLocation.toLowerCase().includes(q)
+      ) {
+        results.push({
+          id: a.id,
+          module: 'assets',
+          title: a.equipmentName,
+          subtitle: `Asset · ${a.branchLocation} · ${a.assignedTo || 'Unassigned'}`,
+          code: a.assetCode,
+        });
+      }
+    }
+
+    for (const ad of db.anydeskEntries) {
+      if (
+        ad.anydeskId.toLowerCase().includes(q) ||
+        ad.serverOrPcName.toLowerCase().includes(q) ||
+        ad.branchDescription.toLowerCase().includes(q)
+      ) {
+        results.push({
+          id: ad.id,
+          module: 'comms',
+          subTab: 'anydesk',
+          title: ad.serverOrPcName,
+          subtitle: `AnyDesk · ${ad.branchDescription}`,
+          code: ad.anydeskId,
+        });
+      }
+    }
+
+    for (const rad of db.radioEntries) {
+      if (
+        rad.callsign.toLowerCase().includes(q) ||
+        rad.departmentRole.toLowerCase().includes(q) ||
+        rad.personnelOrUnit.toLowerCase().includes(q)
+      ) {
+        results.push({
+          id: rad.id,
+          module: 'comms',
+          subTab: 'radio',
+          title: `${rad.callsign} — ${rad.departmentRole}`,
+          subtitle: rad.personnelOrUnit,
+          code: rad.channelNo,
+        });
+      }
+    }
+
+    for (const v of db.wifiVouchers) {
+      if (
+        v.voucherCode.toLowerCase().includes(q) ||
+        v.employeeName.toLowerCase().includes(q) ||
+        v.employeeNumber.toLowerCase().includes(q)
+      ) {
+        results.push({
+          id: v.id,
+          module: 'comms',
+          subTab: 'wifi',
+          title: v.employeeName
+            ? `Voucher ${v.voucherCode} (${v.employeeName})`
+            : `Available Voucher ${v.voucherCode}`,
+          subtitle: `${v.deviceType} · ${v.status}`,
+          code: v.employeeNumber || v.status,
+        });
+      }
+    }
+
+    for (const p of db.spareParts) {
+      if (p.item.toLowerCase().includes(q) || p.description.toLowerCase().includes(q)) {
+        results.push({
+          id: p.id,
+          module: 'parts',
+          title: p.item,
+          subtitle: `Spare Part · Stock Left: ${p.stockLeft}`,
+          code: p.type,
+        });
+      }
+    }
+
+    for (const note of itNotes) {
+      if (
+        note.title.toLowerCase().includes(q) ||
+        note.content.toLowerCase().includes(q) ||
+        note.branchLocation.toLowerCase().includes(q) ||
+        (note.assetCode && note.assetCode.toLowerCase().includes(q))
+      ) {
+        results.push({
+          id: note.id,
+          module: 'team',
+          title: note.title,
+          subtitle: `IT Note · ${note.category} · ${note.branchLocation}`,
+          code: note.assetCode || note.author,
+        });
+      }
+    }
+
+    for (const rep of db.helpdeskReports || []) {
+      const yearTotal = rep.months.reduce(
+        (sum, m) => sum + m.doneResolved + m.pending + m.onGoing,
+        0
+      );
+      const matchedPersonnel = rep.personnels.find((p) =>
+        p.name.toLowerCase().includes(q)
+      );
+      if (
+        String(rep.year).includes(q) ||
+        'helpdesk'.includes(q) ||
+        matchedPersonnel
+      ) {
+        results.push({
+          id: `hd-${rep.year}`,
+          module: 'helpdesk',
+          title: `${rep.year} IT Helpdesk Report`,
+          subtitle: matchedPersonnel
+            ? `${matchedPersonnel.name}: ${matchedPersonnel.count} tickets · Annual Total: ${yearTotal}`
+            : `Annual Tickets: ${yearTotal} · Personnels: ${rep.personnels.length}`,
+          code: String(rep.year),
+        });
+      }
+    }
+
+    for (const sheet of db.googleSheetLinks || []) {
+      if (
+        sheet.label.toLowerCase().includes(q) ||
+        (sheet.description || '').toLowerCase().includes(q) ||
+        'google sheet'.includes(q) ||
+        'spreadsheet'.includes(q)
+      ) {
+        results.push({
+          id: sheet.id,
+          module: sheet.moduleTarget,
+          title: sheet.label,
+          subtitle: `Google Sheet · ${sheet.description || 'Live spreadsheet source'}`,
+          code: 'SHEET',
+        });
+      }
+    }
+
+    for (const bundle of db.assetBundles || []) {
+      const itemsText = [
+        ...bundle.registryAssets.map((r) => `${r.assetCode} ${r.equipmentName}`),
+        ...bundle.accessories.map((a) => a.name),
+      ].join(' ');
+      if (
+        bundle.bundleCode.toLowerCase().includes(q) ||
+        bundle.bundleName.toLowerCase().includes(q) ||
+        bundle.assigneeName.toLowerCase().includes(q) ||
+        bundle.branchLocation.toLowerCase().includes(q) ||
+        itemsText.toLowerCase().includes(q)
+      ) {
+        results.push({
+          id: bundle.id,
+          module: 'assets',
+          subTab: 'bundles',
+          title: `${bundle.bundleCode} — ${bundle.assigneeName}`,
+          subtitle: `Computer Set · ${bundle.branchLocation} · ${bundle.bundleName}`,
+          code: bundle.bundleCode,
+        });
+      }
+    }
+
+    for (const t of db.helpdeskTickets || []) {
+      if (
+        String(t.ticketNo) === q ||
+        t.description.toLowerCase().includes(q) ||
+        t.solution.toLowerCase().includes(q) ||
+        t.notedBy.toLowerCase().includes(q) ||
+        t.attendedBy.toLowerCase().includes(q) ||
+        t.branchLocation.toLowerCase().includes(q)
+      ) {
+        results.push({
+          id: t.id,
+          module: 'helpdesk',
+          title: `Ticket #${t.ticketNo}: ${t.description}`,
+          subtitle: `${t.branchLocation} · ${t.notedBy || 'Staff'} → ${t.attendedBy || 'IT'}`,
+          code: t.date,
+        });
+      }
+    }
+
+    return results.slice(0, 10);
+  }, [globalQuery, db, itNotes]);
+
+  const handleNavigate = (module: ActiveModule, subTab?: string) => {
+    if (module !== 'office') {
+      setShowOtherData(true);
+    }
+    setActiveModule(module);
+    if (module === 'comms' && subTab) {
+      setCommsSubTab(subTab as CommsSubTab);
+    }
+    if (module === 'assets' && subTab) {
+      setAssetViewMode(subTab as 'inventory' | 'schedule' | 'bundles');
+    }
+    setMobileMenuOpen(false);
+  };
+
+  // Upsert helpers
+  const upsertById = <T extends { id: string }>(list: T[], item: T): T[] => {
+    const exists = list.some((x) => x.id === item.id);
+    return exists ? list.map((x) => (x.id === item.id ? item : x)) : [item, ...list];
+  };
+
+  const handleSaveAsset = (asset: Asset) => {
+    updateDb((prev) => ({
+      ...prev,
+      assets: upsertById(prev.assets, asset),
+    }));
+  };
+
+  const handleDeleteAsset = (assetId: string) => {
+    updateDb((prev) => ({
+      ...prev,
+      assets: prev.assets.filter((a) => a.id !== assetId),
+    }));
+  };
+
+  const handleBulkImportAssetsAndPm = (
+    newAssets: Asset[],
+    newTasks: MaintenanceTask[]
+  ) => {
+    updateDb((prev) => {
+      let nextAssets = [...prev.assets];
+      for (const item of newAssets) {
+        nextAssets = upsertById(nextAssets, item);
+      }
+      const nextTasks =
+        newTasks.length > 0
+          ? [...newTasks, ...prev.maintenanceTasks]
+          : prev.maintenanceTasks;
+      return {
+        ...prev,
+        assets: nextAssets,
+        maintenanceTasks: nextTasks,
+      };
+    });
+  };
+
+  const handleSaveMaintenanceTask = (
+    task: MaintenanceTask,
+    updateParentAsset: boolean
+  ) => {
+    updateDb((prev) => {
+      const nextTasks = upsertById(prev.maintenanceTasks, task);
+      let nextAssets = prev.assets;
+
+      if (updateParentAsset) {
+        const now = new Date();
+        const localToday = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+        nextAssets = prev.assets.map((asset) => {
+          const matches =
+            asset.id === task.assetId ||
+            (task.assetCode &&
+              asset.assetCode.toLowerCase() === task.assetCode.toLowerCase());
+          if (!matches) return asset;
+          return {
+            ...asset,
+            condition: task.resultCondition,
+            operationalStatus: task.setAssetStatusTo,
+            lastMaintenanceDate:
+              task.status === 'Done'
+                ? task.actualDate || localToday
+                : asset.lastMaintenanceDate,
+          };
+        });
+      }
+
+      return {
+        ...prev,
+        maintenanceTasks: nextTasks,
+        assets: nextAssets,
+      };
+    });
+  };
+
+  const handleResetMaintenance = (payload: MaintenanceResetPayload) => {
+    const getTaskYear = (t: MaintenanceTask): number =>
+      (Number.isFinite(Number(t.year)) && Number(t.year) > 1990 ? Number(t.year) : 0) ||
+      Number((t.scheduledDate || '').slice(0, 4)) ||
+      Number((t.actualDate || '').slice(0, 4)) ||
+      Number((t.seqNumber || '').slice(0, 4)) ||
+      2026;
+
+    const normalizeQuarter = (q: string | undefined): MaintenanceTask['quarter'] => {
+      const upper = (q || '').toUpperCase();
+      if (upper === 'Q1' || upper === 'Q2' || upper === 'Q3' || upper === 'Q4') {
+        return upper;
+      }
+      return 'Q4';
+    };
+
+    const quarterDefaultMonth = (q: MaintenanceTask['quarter']): string =>
+      q === 'Q1' ? '01' : q === 'Q2' ? '04' : q === 'Q3' ? '07' : '10';
+
+    const shiftYearInDate = (
+      dateStr: string,
+      targetYear: number,
+      quarter: MaintenanceTask['quarter']
+    ): string => {
+      if (!dateStr || !/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
+        return `${targetYear}-${quarterDefaultMonth(quarter)}-15`;
+      }
+      const [, mm, dd] = dateStr.split('-');
+      if (mm === '02' && dd === '29') {
+        const isLeap =
+          (targetYear % 4 === 0 && targetYear % 100 !== 0) || targetYear % 400 === 0;
+        return `${targetYear}-02-${isLeap ? '29' : '28'}`;
+      }
+      return `${targetYear}-${mm}-${dd}`;
+    };
+
+    const quarterLabel = (q: MaintenanceTask['quarter']): string =>
+      q === 'Q1' ? '1ST' : q === 'Q2' ? '2ND' : q === 'Q3' ? '3RD' : '4TH';
+
+    const targetYearNum = Number(payload.targetYear) || new Date().getFullYear() + 1;
+
+    updateDb((prev) => {
+      let nextTasks: MaintenanceTask[] = prev.maintenanceTasks;
+
+      if (payload.mode === 'clear') {
+        nextTasks =
+          payload.sourceYear === 'ALL' || payload.sourceYear === 'FROM_ASSETS'
+            ? []
+            : prev.maintenanceTasks.filter(
+                (t) => getTaskYear(t) !== Number(payload.sourceYear)
+              );
+      } else if (payload.mode === 'reset-pending') {
+        nextTasks = prev.maintenanceTasks.map((t) => {
+          if (
+            payload.sourceYear !== 'ALL' &&
+            payload.sourceYear !== 'FROM_ASSETS' &&
+            getTaskYear(t) !== Number(payload.sourceYear)
+          ) {
+            return t;
+          }
+          return {
+            ...t,
+            year: getTaskYear(t),
+            actualDate: '',
+            status: 'Pending',
+            remarks: '',
+            checklistItems: DEFAULT_CHECKLIST.map((c) => ({
+              ...c,
+              checked: false,
+              remarks: '',
+            })),
+          };
+        });
+      } else if (payload.mode === 'rollover') {
+        let clonedForTarget: MaintenanceTask[] = [];
+
+        if (payload.sourceYear === 'FROM_ASSETS') {
+          clonedForTarget = prev.assets.map((asset, idx) => ({
+            id: generateUid('pm'),
+            assetId: asset.id,
+            assetCode: asset.assetCode,
+            equipmentName: asset.equipmentName,
+            branchLocation: asset.branchLocation,
+            seqNumber: `${targetYearNum}1ST-${String(idx + 1).padStart(2, '0')}`,
+            formCode: 'INF-SUP-PRMC-2025 / SUP-PRMC-2022-00',
+            description: `${asset.brand} ${asset.model}`.trim() || asset.equipmentName,
+            incharge: asset.assignedTo || '',
+            position: '',
+            department: '',
+            quarter: 'Q1',
+            year: targetYearNum,
+            technician: 'Mac',
+            scheduledDate: `${targetYearNum}-01-15`,
+            actualDate: '',
+            status: 'Pending',
+            checklistItems: DEFAULT_CHECKLIST.map((c) => ({
+              ...c,
+              checked: false,
+              remarks: '',
+            })),
+            remarks: '',
+            resultCondition: asset.condition,
+            setAssetStatusTo: asset.operationalStatus,
+          }));
+        } else {
+          let sourcePool: MaintenanceTask[];
+          if (payload.sourceYear === 'ALL') {
+            const years = prev.maintenanceTasks.map(getTaskYear);
+            const latestYear = years.length > 0 ? Math.max(...years) : new Date().getFullYear();
+            sourcePool = prev.maintenanceTasks.filter((t) => getTaskYear(t) === latestYear);
+          } else {
+            sourcePool = prev.maintenanceTasks.filter(
+              (t) => getTaskYear(t) === Number(payload.sourceYear)
+            );
+          }
+
+          clonedForTarget = sourcePool.map((t, idx) => {
+            const q = normalizeQuarter(t.quarter);
+            return {
+              ...t,
+              id: generateUid('pm'),
+              quarter: q,
+              year: targetYearNum,
+              seqNumber: `${targetYearNum}${quarterLabel(q)}-${String(idx + 1).padStart(2, '0')}`,
+              scheduledDate: shiftYearInDate(
+                t.scheduledDate || t.actualDate,
+                targetYearNum,
+                q
+              ),
+              actualDate: '',
+              status: 'Pending',
+              remarks: '',
+              checklistItems: DEFAULT_CHECKLIST.map((c) => ({
+                ...c,
+                checked: false,
+                remarks: '',
+              })),
+            };
+          });
+        }
+
+        if (clonedForTarget.length === 0) {
+          return prev;
+        }
+
+        if (payload.keepHistory) {
+          const retained = prev.maintenanceTasks.filter(
+            (t) => getTaskYear(t) !== targetYearNum
+          );
+          nextTasks = [...clonedForTarget, ...retained];
+        } else {
+          nextTasks = clonedForTarget;
+        }
+      }
+
+      const nextAssets = payload.resetAssetLastPmDate
+        ? prev.assets.map((a) => ({ ...a, lastMaintenanceDate: '' }))
+        : prev.assets;
+
+      return {
+        ...prev,
+        maintenanceTasks: nextTasks,
+        assets: nextAssets,
+      };
+    });
+  };
+
+  const handleOpenAddSheetLink = (
+    defaultTarget: GoogleSheetTargetModule = 'dashboard'
+  ) => {
+    setEditingSheetLink(null);
+    setSheetDefaultTarget(defaultTarget);
+    setSheetModalOpen(true);
+  };
+
+  const handleOpenEditSheetLink = (link: GoogleSheetLink) => {
+    setEditingSheetLink(link);
+    setSheetDefaultTarget(link.moduleTarget);
+    setSheetModalOpen(true);
+  };
+
+  const handleSaveSheetLink = (link: GoogleSheetLink) => {
+    updateDb((prev) => ({
+      ...prev,
+      googleSheetLinks: upsertById(prev.googleSheetLinks || [], link),
+    }));
+  };
+
+  const handleDeleteSheetLink = (id: string) => {
+    updateDb((prev) => ({
+      ...prev,
+      googleSheetLinks: (prev.googleSheetLinks || []).filter((l) => l.id !== id),
+    }));
+  };
+
+  const handleRestoreDefaultSheets = () => {
+    updateDb((prev) => {
+      const existing = prev.googleSheetLinks || [];
+      const defaultIds = new Set(DEFAULT_GOOGLE_SHEET_LINKS.map((d) => d.id));
+      const customOnly = existing.filter((l) => !defaultIds.has(l.id));
+      return {
+        ...prev,
+        googleSheetLinks: [
+          ...structuredClone(DEFAULT_GOOGLE_SHEET_LINKS),
+          ...customOnly,
+        ],
+      };
+    });
+  };
+
+  const handleSaveBundle = (bundle: AssetBundle) => {
+    updateDb((prev) => ({
+      ...prev,
+      assetBundles: upsertById(prev.assetBundles || [], bundle),
+    }));
+  };
+
+  const handleDeleteBundle = (bundleId: string) => {
+    updateDb((prev) => ({
+      ...prev,
+      assetBundles: (prev.assetBundles || []).filter((b) => b.id !== bundleId),
+    }));
+  };
+
+  const handleCloseScannedView = () => {
+    setPreviewBundle(null);
+    setScannedRoute({ active: false, bundle: null });
+    try {
+      const url = new URL(window.location.href);
+      if (url.searchParams.has('bundle')) {
+        url.searchParams.delete('bundle');
+        window.history.replaceState({}, '', url.pathname + url.search + url.hash);
+      }
+    } catch {
+      // ignore history errors
+    }
+  };
+
+  const handleSignOut = () => {
+    void signOutOperator();
+    setAuthUser(null);
+    setAuthRejectionMsg('');
+    setIsLoaded(false);
+    setMobileMenuOpen(false);
+    setBackupModalOpen(false);
+    setApprovedEmailsModalOpen(false);
+    setSheetModalOpen(false);
+  };
+
+  if (voucherFormRoute) {
+    return <VoucherRegistrationPage />;
+  }
+
+  if (previewBundle || scannedRoute.active) {
+    return (
+      <ScannedBundlePage
+        bundle={previewBundle || scannedRoute.bundle}
+        error={previewBundle ? undefined : scannedRoute.error}
+        liveAssets={authUser ? db.assets : []}
+        isAuthenticated={Boolean(authUser)}
+        theme={theme}
+        onToggleTheme={() => setTheme((t) => (t === 'light' ? 'dark' : 'light'))}
+        onBackToPortal={handleCloseScannedView}
+      />
+    );
+  }
+
+  if (!authReady) {
+    return (
+      <div className="min-h-[100dvh] flex items-center justify-center bg-stone-50 dark:bg-stone-950 text-stone-600 dark:text-stone-300">
+        <div className="flex flex-col items-center gap-3">
+          <div className="w-8 h-8 rounded-full border-2 border-orange-500 border-t-transparent animate-spin" />
+          <p className="text-xs font-medium">Checking operator session...</p>
+        </div>
+      </div>
+    );
+  }
+
+  if (!authUser) {
+    return (
+      <LoginScreen
+        theme={theme}
+        onToggleTheme={() => setTheme((t) => (t === 'light' ? 'dark' : 'light'))}
+        externalError={authRejectionMsg}
+        onClearExternalError={() => {
+          clearAuthRejectionNotice();
+          setAuthRejectionMsg('');
+        }}
+        onLoginSuccess={(user) => {
+          setAuthRejectionMsg('');
+          setAuthUser(user);
+        }}
+      />
+    );
+  }
+
+  return (
+    <div className="min-h-screen flex bg-stone-50 dark:bg-stone-950 text-stone-900 dark:text-stone-100">
+      {/* Mobile Sidebar Backdrop */}
+      {showOtherData && mobileMenuOpen && (
+        <div
+          className="fixed inset-0 z-40 bg-stone-950/50 lg:hidden"
+          onClick={() => setMobileMenuOpen(false)}
+        />
+      )}
+
+      {/* Left Collapsible Navigation Sidebar */}
+      {showOtherData && (
+      <aside
+        className={`fixed lg:sticky top-0 left-0 z-40 h-[100dvh] bg-white dark:bg-stone-900 border-r border-stone-200 dark:border-stone-800 flex flex-col transition-all duration-200 shrink-0 ${
+          sidebarCollapsed ? 'lg:w-[68px]' : 'lg:w-[248px]'
+        } ${
+          mobileMenuOpen
+            ? 'translate-x-0 w-[260px]'
+            : '-translate-x-full lg:translate-x-0'
+        }`}
+      >
+        {/* Sidebar Brand */}
+        <div className="h-14 px-3 flex items-center justify-between border-b border-stone-200 dark:border-stone-800">
+          <button
+            type="button"
+            onClick={() => handleNavigate('office')}
+            className={`flex items-center gap-2 min-w-0 text-left ${
+              sidebarCollapsed ? 'lg:justify-center lg:w-full' : ''
+            }`}
+            title="TRISTELLAR IT DEPT."
+          >
+            <div className="inline-flex items-center justify-center rounded-md bg-white dark:bg-white/95 px-1.5 py-0.5 shrink-0">
+              <img
+                src={`${import.meta.env.BASE_URL}assets/aistudio/TTC.Logo.Tagline_MKT_Ver7824_3b47c9b8.png`}
+                alt="TriStellar — Bigas ng Bayan"
+                className={
+                  sidebarCollapsed
+                    ? 'h-5 w-auto max-w-[44px] object-contain'
+                    : 'h-7 w-auto max-w-[108px] object-contain'
+                }
+              />
+            </div>
+            {!sidebarCollapsed && (
+              <span className="font-display font-bold text-[11px] tracking-tight text-stone-800 dark:text-stone-100 whitespace-nowrap truncate">
+                IT DEPT.
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setMobileMenuOpen(false)}
+            aria-label="Close navigation menu"
+            className="lg:hidden p-1.5 rounded-md text-stone-500 hover:bg-stone-100 dark:hover:bg-stone-800"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        {/* Navigation Links */}
+        <nav className="flex-1 p-3 space-y-1 overflow-y-auto" aria-label="Primary Navigation">
+          {NAV_ITEMS.map((item) => {
+            const active = activeModule === item.id;
+            const showUnread = item.id === 'team' && unreadChatCount > 0;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => handleNavigate(item.id)}
+                title={sidebarCollapsed ? item.label : undefined}
+                className={`relative w-full flex items-center justify-between gap-3 px-3 py-2.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap ${
+                  active
+                    ? 'bg-orange-50 text-orange-700 dark:bg-orange-950/60 dark:text-orange-300'
+                    : 'text-stone-600 dark:text-stone-400 hover:text-stone-900 dark:hover:text-stone-100 hover:bg-stone-100/70 dark:hover:bg-stone-800/60'
+                } ${sidebarCollapsed ? 'lg:justify-center lg:px-0' : ''}`}
+              >
+                <span className="flex items-center gap-3 min-w-0">
+                  {item.icon}
+                  {!sidebarCollapsed && <span className="truncate">{item.label}</span>}
+                </span>
+                {showUnread && (
+                  <span
+                    className={`font-mono tabular-nums text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-orange-600 text-white ${
+                      sidebarCollapsed ? 'absolute top-1.5 right-1.5 px-1 py-0' : ''
+                    }`}
+                  >
+                    {unreadChatCount > 9 ? '9+' : unreadChatCount}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </nav>
+
+        {/* Mobile Operator & Sign Out Footer */}
+        <div className="lg:hidden p-3 border-t border-stone-200 dark:border-stone-800 space-y-2 bg-stone-50/70 dark:bg-stone-950/50">
+          <div className="px-2 py-1 flex items-center justify-between gap-2 text-xs">
+            <span className="text-stone-500 dark:text-stone-400">Signed in as</span>
+            <span className="font-semibold text-stone-900 dark:text-stone-100 truncate">
+              {authUser.displayName}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={handleSignOut}
+            className="w-full min-h-[42px] inline-flex items-center justify-center gap-2 px-3 py-2 rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 text-xs font-semibold text-stone-700 dark:text-stone-200 hover:bg-rose-50 hover:text-rose-700 hover:border-rose-200 dark:hover:bg-rose-950/40 dark:hover:text-rose-300 dark:hover:border-rose-800 transition-colors whitespace-nowrap"
+          >
+            <LogOut className="w-4 h-4 shrink-0" />
+            <span>Sign Out / Switch Operator</span>
+          </button>
+        </div>
+
+        {/* Collapse Sidebar Toggle (Desktop) */}
+        <div className="hidden lg:block p-3 border-t border-stone-200 dark:border-stone-800">
+          <button
+            type="button"
+            onClick={() => setSidebarCollapsed((c) => !c)}
+            className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-lg text-xs font-medium text-stone-600 dark:text-stone-400 hover:text-stone-900 dark:hover:text-stone-100 hover:bg-stone-100 dark:hover:bg-stone-800 transition-colors"
+          >
+            {sidebarCollapsed ? (
+              <PanelLeftOpen className="w-4 h-4" />
+            ) : (
+              <>
+                <PanelLeftClose className="w-4 h-4" />
+                <span>Collapse Sidebar</span>
+              </>
+            )}
+          </button>
+        </div>
+      </aside>
+      )}
+
+      {/* Main Content Shell */}
+      <div className="flex-1 min-w-0 flex flex-col">
+        {/* Top Bar */}
+        <header className="sticky top-0 z-30 h-14 bg-white/95 dark:bg-stone-900/95 backdrop-blur border-b border-stone-200 dark:border-stone-800 px-3 sm:px-4 lg:px-6 flex items-center justify-between gap-2 sm:gap-4">
+          <div className="flex items-center gap-2 sm:gap-3 flex-1 min-w-0">
+            {showOtherData ? (
+              <>
+                <button
+                  type="button"
+                  onClick={() => setMobileMenuOpen(true)}
+                  aria-label="Open navigation menu"
+                  className="lg:hidden p-2 rounded-lg text-stone-600 dark:text-stone-300 hover:bg-stone-100 dark:hover:bg-stone-800 shrink-0"
+                >
+                  <Menu className="w-4 h-4" />
+                </button>
+
+                {/* Global Search Bar */}
+                <div ref={searchWrapperRef} className="relative flex-1 min-w-0 max-w-md">
+                  <Search className="w-4 h-4 text-stone-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="text"
+                    value={globalQuery}
+                    onFocus={() => setSearchFocused(true)}
+                    onChange={(e) => {
+                      setGlobalQuery(e.target.value);
+                      setSearchFocused(true);
+                    }}
+                    placeholder="Global search: asset code, AnyDesk ID, callsign, voucher..."
+                    className="w-full pl-9 pr-3 py-1.5 text-xs rounded-lg border border-stone-200 dark:border-stone-700 bg-stone-50 dark:bg-stone-950 text-stone-900 dark:text-stone-100 focus:outline-none focus:ring-2 focus:ring-orange-500/40"
+                  />
+
+              {searchFocused && globalQuery.trim().length > 0 && (
+                <div className="absolute left-0 right-0 mt-1.5 bg-white dark:bg-stone-900 border border-stone-200 dark:border-stone-800 rounded-xl shadow-lg overflow-hidden z-50">
+                  {globalResults.length === 0 ? (
+                    <div className="p-4 text-xs text-stone-500 dark:text-stone-400 text-center">
+                      No matching records across modules.
+                    </div>
+                  ) : (
+                    <div className="divide-y divide-stone-100 dark:divide-stone-800 max-h-80 overflow-y-auto">
+                      {globalResults.map((res) => (
+                        <button
+                          key={`${res.module}-${res.id}`}
+                          type="button"
+                          onClick={() => {
+                            handleNavigate(res.module, res.subTab);
+                            setSearchFocused(false);
+                            setGlobalQuery('');
+                          }}
+                          className="w-full text-left px-4 py-2.5 hover:bg-stone-50 dark:hover:bg-stone-800/60 flex items-center justify-between gap-3 transition-colors"
+                        >
+                          <div className="min-w-0">
+                            <p className="text-xs font-semibold text-stone-900 dark:text-stone-100 truncate">
+                              {res.title}
+                            </p>
+                            <p className="text-[11px] text-stone-500 dark:text-stone-400 truncate">
+                              {res.subtitle}
+                            </p>
+                          </div>
+                          <div className="flex items-center gap-2 shrink-0">
+                            {res.code && (
+                              <span className="font-mono text-[11px] font-medium text-orange-600 dark:text-orange-400">
+                                {res.code}
+                              </span>
+                            )}
+                            <ArrowRight className="w-3.5 h-3.5 text-stone-400" />
+                          </div>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                  </div>
+                )}
+              </div>
+              </>
+            ) : (
+              <button
+                type="button"
+                onClick={() => handleNavigate('office')}
+                className="flex items-center gap-2.5 min-w-0 text-left"
+                title="TRISTELLAR IT DEPT. — AI Office"
+              >
+                <div className="inline-flex items-center justify-center rounded-md bg-white dark:bg-white/95 px-1.5 py-0.5 shrink-0 border border-stone-200/70 dark:border-stone-700/60">
+                  <img
+                    src={`${import.meta.env.BASE_URL}assets/aistudio/TTC.Logo.Tagline_MKT_Ver7824_3b47c9b8.png`}
+                    alt="TriStellar — Bigas ng Bayan"
+                    className="h-6 w-auto max-w-[96px] object-contain"
+                  />
+                </div>
+                <div className="min-w-0">
+                  <span className="font-display font-bold text-xs tracking-tight text-stone-900 dark:text-stone-100 whitespace-nowrap block">
+                    AI Office HQ
+                  </span>
+                </div>
+              </button>
+            )}
+          </div>
+
+          {/* Top Bar Right Controls: Operator, Backup/Restore JSON, Theme Toggle, Sign Out */}
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+            <span className="hidden md:inline-flex items-center px-2 py-1 text-xs font-medium text-stone-500 dark:text-stone-400 whitespace-nowrap shrink-0">
+              Operator:
+              <strong className="ml-1 font-semibold text-stone-900 dark:text-stone-100">
+                {authUser.displayName}
+              </strong>
+            </span>
+
+            <button
+              type="button"
+              onClick={() => {
+                setDeltaSyncError(null);
+                setSelectedDeltaStationId(null);
+                setDeltaModalOpen(true);
+              }}
+              aria-label="Open Delta Monitor Alerts"
+              title="Delta Monitor Alerts"
+              className={`inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 ${
+                unacknowledgedDeltaCount > 0
+                  ? 'border-orange-300 dark:border-orange-800 bg-orange-50 dark:bg-orange-950/50 text-orange-800 dark:text-orange-200 hover:bg-orange-100 dark:hover:bg-orange-950'
+                  : 'border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 text-stone-700 dark:text-stone-200 hover:bg-stone-50 dark:hover:bg-stone-800'
+              }`}
+            >
+              <BellRing className="w-3.5 h-3.5" />
+              <span className="hidden md:inline">Delta Alerts</span>
+              {unacknowledgedDeltaCount > 0 && (
+                <span className="font-mono tabular-nums text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-orange-600 text-white">
+                  {unacknowledgedDeltaCount > 99 ? '99+' : unacknowledgedDeltaCount}
+                </span>
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => openAgentChat('all')}
+              aria-label="Chat with Operations Agents"
+              title="Chat with Operations Agents"
+              className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 text-xs font-medium rounded-lg border border-orange-200 dark:border-orange-800 bg-orange-50/80 dark:bg-orange-950/40 text-orange-800 dark:text-orange-200 hover:bg-orange-100 dark:hover:bg-orange-950/70 transition-colors whitespace-nowrap shrink-0"
+            >
+              <Bot className="w-3.5 h-3.5" />
+              <span className="hidden md:inline">Chat Agent</span>
+            </button>
+
+            {authUser.role === 'IT Lead' && (
+              <button
+                type="button"
+                onClick={() => setApprovedEmailsModalOpen(true)}
+                aria-label="Manage Approved Login Emails"
+                title="Manage Approved Login Emails"
+                className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 text-xs font-medium rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 text-stone-700 dark:text-stone-200 hover:bg-stone-50 dark:hover:bg-stone-800 transition-colors whitespace-nowrap shrink-0"
+              >
+                <ShieldCheck className="w-3.5 h-3.5 text-orange-600 dark:text-orange-400" />
+                <span className="hidden md:inline">Approved Logins</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => {
+                if (showOtherData) {
+                  setShowOtherData(false);
+                  setActiveModule('office');
+                  setMobileMenuOpen(false);
+                  setSearchFocused(false);
+                } else {
+                  setShowOtherData(true);
+                }
+              }}
+              aria-label={showOtherData ? 'Hide other data modules' : 'Show all data modules'}
+              title={showOtherData ? 'Hide other data modules' : 'Show all data modules'}
+              className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 text-xs font-medium rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 text-stone-700 dark:text-stone-200 hover:bg-stone-50 dark:hover:bg-stone-800 transition-colors whitespace-nowrap shrink-0"
+            >
+              {showOtherData ? (
+                <>
+                  <EyeOff className="w-3.5 h-3.5" />
+                  <span className="hidden md:inline">Hide Data</span>
+                </>
+              ) : (
+                <>
+                  <Eye className="w-3.5 h-3.5" />
+                  <span className="hidden md:inline">Show Data</span>
+                </>
+              )}
+            </button>
+
+            {showOtherData && (
+              <button
+                type="button"
+                onClick={() => setBackupModalOpen(true)}
+                className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 text-xs font-medium rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 text-stone-700 dark:text-stone-200 hover:bg-stone-50 dark:hover:bg-stone-800 transition-colors whitespace-nowrap shrink-0"
+              >
+                <DatabaseBackup className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Backup / Restore JSON</span>
+                <span className="sm:hidden">Backup</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => setTheme((t) => (t === 'light' ? 'dark' : 'light'))}
+              aria-label={theme === 'light' ? 'Switch to dark mode' : 'Switch to light mode'}
+              title={theme === 'light' ? 'Switch to dark mode' : 'Switch to light mode'}
+              className="p-2 rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 text-stone-700 dark:text-stone-200 hover:bg-stone-50 dark:hover:bg-stone-800 transition-colors shrink-0"
+            >
+              {theme === 'light' ? (
+                <Moon className="w-4 h-4" />
+              ) : (
+                <Sun className="w-4 h-4" />
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={handleSignOut}
+              aria-label="Sign out"
+              title="Sign out"
+              className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 text-xs font-medium rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 text-stone-700 dark:text-stone-200 hover:bg-rose-50 hover:text-rose-700 hover:border-rose-200 dark:hover:bg-rose-950/40 dark:hover:text-rose-300 dark:hover:border-rose-800 transition-colors whitespace-nowrap shrink-0"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Sign Out</span>
+            </button>
+          </div>
+        </header>
+
+        {/* Active Module Content */}
+        <main className="flex-1 p-4 lg:p-6 max-w-[1600px] w-full mx-auto">
+          {!isLoaded ? (
+            <div className="space-y-4">
+              <div className="h-8 w-64 rounded-lg bg-stone-200 dark:bg-stone-800 animate-pulse" />
+              <div className="h-[540px] rounded-xl bg-stone-200 dark:bg-stone-800 animate-pulse" />
+            </div>
+          ) : (
+            <>
+              {activeModule === 'office' && (
+                <section className="bg-white dark:bg-stone-900 border border-stone-200 dark:border-stone-800 rounded-xl p-4 sm:p-5">
+                  <DeltaStationBoard
+                    deltas={cmmsDeltas}
+                    monitorState={monitorState}
+                    selectedStationId={selectedDeltaStationId}
+                    syncing={deltaSyncing}
+                    fullViewport
+                    operatorName={authUser.displayName}
+                    onTriggerSync={handleTriggerDeltaSync}
+                    onOpenAgentChat={(agentId) => openAgentChat(agentId)}
+                    onUpdateDeltaStatus={handleUpdateDeltaStatus}
+                    onOpenModule={handleNavigate}
+                    onDataMutated={() => {
+                      // Agent mutations are applied directly to state and persisted to Firestore via registerAgentLiveContext
+                    }}
+                    onOpenAllAlerts={() => {
+                      setDeltaSyncError(null);
+                      setSelectedDeltaStationId(null);
+                      setDeltaModalOpen(true);
+                    }}
+                    onSelectStation={(stationId) => {
+                      setSelectedDeltaStationId(stationId);
+                    }}
+                    onOpenStationAlerts={(stationId) => {
+                      setSelectedDeltaStationId(stationId);
+                      setDeltaSyncError(null);
+                      setDeltaModalOpen(true);
+                    }}
+                  />
+                </section>
+              )}
+
+              {activeModule === 'dashboard' && (
+                <ExecutiveDashboard
+                  db={db}
+                  onNavigate={handleNavigate}
+                  onFilterAssetsByBranch={(branch) => {
+                    setAssetBranchJump(branch);
+                    setActiveModule('assets');
+                  }}
+                  onAddSheetLink={handleOpenAddSheetLink}
+                  onEditSheetLink={handleOpenEditSheetLink}
+                  onDeleteSheetLink={handleDeleteSheetLink}
+                  onRestoreDefaultSheets={handleRestoreDefaultSheets}
+                  unacknowledgedDeltaCount={unacknowledgedDeltaCount}
+                  onOpenDeltaAlerts={() => {
+                    setDeltaSyncError(null);
+                    setSelectedDeltaStationId(null);
+                    setDeltaModalOpen(true);
+                  }}
+                  deltas={cmmsDeltas}
+                  monitorState={monitorState}
+                  deltaSyncing={deltaSyncing}
+                  operatorName={authUser.displayName}
+                  onTriggerDeltaSync={handleTriggerDeltaSync}
+                  onOpenDeltaAlertsForStation={(stationId) => {
+                    setDeltaSyncError(null);
+                    setSelectedDeltaStationId(stationId);
+                    setDeltaModalOpen(true);
+                  }}
+                  onOpenAgentChat={(agentId) => openAgentChat(agentId)}
+                  onUpdateDeltaStatus={handleUpdateDeltaStatus}
+                  onDataMutated={() => {
+                    // Agent mutations are applied directly to state and persisted to Firestore via registerAgentLiveContext
+                  }}
+                />
+              )}
+
+              {activeModule === 'assets' && (
+                <AssetRegistryModule
+                  assets={db.assets}
+                  maintenanceTasks={db.maintenanceTasks}
+                  assetBundles={db.assetBundles || []}
+                  initialBranchFilter={assetBranchJump}
+                  initialViewMode={assetViewMode}
+                  onViewModeChange={setAssetViewMode}
+                  googleSheetLinks={db.googleSheetLinks || []}
+                  onAddSheetLink={handleOpenAddSheetLink}
+                  onEditSheetLink={handleOpenEditSheetLink}
+                  onSaveAsset={handleSaveAsset}
+                  onDeleteAsset={handleDeleteAsset}
+                  onSaveBundle={handleSaveBundle}
+                  onDeleteBundle={handleDeleteBundle}
+                  onPreviewScannedBundle={(bundle) => setPreviewBundle(bundle)}
+                  onBulkImportAssetsAndPm={handleBulkImportAssetsAndPm}
+                  onOpenMaintenanceForAsset={(code) => {
+                    setPmSearchJump(code);
+                    setActiveModule('maintenance');
+                  }}
+                />
+              )}
+
+              {activeModule === 'maintenance' && (
+                <PreventiveMaintenanceModule
+                  tasks={db.maintenanceTasks}
+                  assets={db.assets}
+                  db={db}
+                  voucherSubmissions={voucherSubmissions}
+                  itNotes={itNotes}
+                  cmmsDeltas={cmmsDeltas}
+                  initialSearch={pmSearchJump}
+                  initialPresetScheduleDate={pmPresetScheduleDate}
+                  onConsumePresetScheduleDate={() => setPmPresetScheduleDate(null)}
+                  onNavigateModule={handleNavigate}
+                  googleSheetLinks={db.googleSheetLinks || []}
+                  onAddSheetLink={handleOpenAddSheetLink}
+                  onEditSheetLink={handleOpenEditSheetLink}
+                  onSaveTask={handleSaveMaintenanceTask}
+                  onDeleteTask={(id) =>
+                    updateDb((prev) => ({
+                      ...prev,
+                      maintenanceTasks: prev.maintenanceTasks.filter((t) => t.id !== id),
+                    }))
+                  }
+                  onBulkImportTasks={(imported) =>
+                    updateDb((prev) => ({
+                      ...prev,
+                      maintenanceTasks: [...imported, ...prev.maintenanceTasks],
+                    }))
+                  }
+                  onResetMaintenance={handleResetMaintenance}
+                />
+              )}
+
+              {activeModule === 'calendar' && (
+                <OperationsCalendarModule
+                  db={db}
+                  voucherSubmissions={voucherSubmissions}
+                  itNotes={itNotes}
+                  cmmsDeltas={cmmsDeltas}
+                  onNavigateModule={handleNavigate}
+                  onAssignPmFromCalendar={(dateStr) => {
+                    setPmPresetScheduleDate(dateStr);
+                    setActiveModule('maintenance');
+                  }}
+                />
+              )}
+
+              {activeModule === 'parts' && (
+                <PartsDisposalModule
+                  spareParts={db.spareParts}
+                  disposalItems={db.disposalItems}
+                  onSaveSparePart={(item: SparePartRequest) =>
+                    updateDb((prev) => ({
+                      ...prev,
+                      spareParts: upsertById(prev.spareParts, item),
+                    }))
+                  }
+                  onDeleteSparePart={(id) =>
+                    updateDb((prev) => ({
+                      ...prev,
+                      spareParts: prev.spareParts.filter((p) => p.id !== id),
+                    }))
+                  }
+                  onBulkImportSpareParts={(items) =>
+                    updateDb((prev) => ({
+                      ...prev,
+                      spareParts: [...items, ...prev.spareParts],
+                    }))
+                  }
+                  onSaveDisposalItem={(item: DisposalKeepItem) =>
+                    updateDb((prev) => ({
+                      ...prev,
+                      disposalItems: upsertById(prev.disposalItems, item),
+                    }))
+                  }
+                  onDeleteDisposalItem={(id) =>
+                    updateDb((prev) => ({
+                      ...prev,
+                      disposalItems: prev.disposalItems.filter((d) => d.id !== id),
+                    }))
+                  }
+                  onBulkImportDisposalItems={(items) =>
+                    updateDb((prev) => ({
+                      ...prev,
+                      disposalItems: [...items, ...prev.disposalItems],
+                    }))
+                  }
+                />
+              )}
+
+              {activeModule === 'comms' && (
+                <CommsDirectoryModule
+                  initialSubTab={commsSubTab}
+                  googleSheetLinks={db.googleSheetLinks || []}
+                  onAddSheetLink={handleOpenAddSheetLink}
+                  onEditSheetLink={handleOpenEditSheetLink}
+                  anydeskEntries={db.anydeskEntries}
+                  radioEntries={db.radioEntries}
+                  wifiAuthorizedDevices={db.wifiAuthorizedDevices}
+                  wifiVouchers={db.wifiVouchers}
+                  voucherSubmissions={voucherSubmissions}
+                  onDeleteVoucherSubmission={(id) => {
+                    setVoucherSubmissions((prev) => prev.filter((s) => s.id !== id));
+                    void deleteRemoteVoucherSubmission(id);
+                  }}
+                  onSaveAnydesk={(entry: AnyDeskEntry) =>
+                    updateDb((prev) => ({
+                      ...prev,
+                      anydeskEntries: upsertById(prev.anydeskEntries, entry),
+                    }))
+                  }
+                  onDeleteAnydesk={(id) =>
+                    updateDb((prev) => ({
+                      ...prev,
+                      anydeskEntries: prev.anydeskEntries.filter((x) => x.id !== id),
+                    }))
+                  }
+                  onBulkImportAnydesk={(items) =>
+                    updateDb((prev) => ({
+                      ...prev,
+                      anydeskEntries: [...items, ...prev.anydeskEntries],
+                    }))
+                  }
+                  onSaveRadio={(entry: RadioEntry) =>
+                    updateDb((prev) => ({
+                      ...prev,
+                      radioEntries: upsertById(prev.radioEntries, entry),
+                    }))
+                  }
+                  onDeleteRadio={(id) =>
+                    updateDb((prev) => ({
+                      ...prev,
+                      radioEntries: prev.radioEntries.filter((x) => x.id !== id),
+                    }))
+                  }
+                  onBulkImportRadio={(items) =>
+                    updateDb((prev) => ({
+                      ...prev,
+                      radioEntries: [...items, ...prev.radioEntries],
+                    }))
+                  }
+                  onSaveAuthorizedDevice={(entry: WifiAuthorizedDevice) =>
+                    updateDb((prev) => ({
+                      ...prev,
+                      wifiAuthorizedDevices: upsertById(prev.wifiAuthorizedDevices, entry),
+                    }))
+                  }
+                  onDeleteAuthorizedDevice={(id) =>
+                    updateDb((prev) => ({
+                      ...prev,
+                      wifiAuthorizedDevices: prev.wifiAuthorizedDevices.filter(
+                        (x) => x.id !== id
+                      ),
+                    }))
+                  }
+                  onBulkImportAuthorizedDevices={(items) =>
+                    updateDb((prev) => ({
+                      ...prev,
+                      wifiAuthorizedDevices: [...items, ...prev.wifiAuthorizedDevices],
+                    }))
+                  }
+                  onSaveVoucher={(entry: WifiVoucher) =>
+                    updateDb((prev) => ({
+                      ...prev,
+                      wifiVouchers: upsertById(prev.wifiVouchers, entry),
+                    }))
+                  }
+                  onDeleteVoucher={(id) =>
+                    updateDb((prev) => ({
+                      ...prev,
+                      wifiVouchers: prev.wifiVouchers.filter((x) => x.id !== id),
+                    }))
+                  }
+                  onBulkImportVouchers={(items) =>
+                    updateDb((prev) => ({
+                      ...prev,
+                      wifiVouchers: mergeWifiVouchers(prev.wifiVouchers, items),
+                    }))
+                  }
+                  onReloadVouchers={handleReloadInitialVouchers}
+                  reloadingVouchers={reloadingVouchers}
+                />
+              )}
+
+              {activeModule === 'helpdesk' && (
+                <HelpdeskReportModule
+                  reports={db.helpdeskReports || []}
+                  tickets={db.helpdeskTickets || []}
+                  googleSheetLinks={db.googleSheetLinks || []}
+                  onAddSheetLink={handleOpenAddSheetLink}
+                  onEditSheetLink={handleOpenEditSheetLink}
+                  onSaveReports={(nextReports) =>
+                    updateDb((prev) => ({
+                      ...prev,
+                      helpdeskReports: nextReports,
+                    }))
+                  }
+                  onSaveTickets={(nextTickets) =>
+                    updateDb((prev) => ({
+                      ...prev,
+                      helpdeskTickets: nextTickets,
+                    }))
+                  }
+                  onReloadInitialLog={handleReloadInitialHelpdeskLog}
+                  reloadingLog={reloadingHelpdeskLog}
+                />
+              )}
+
+              {activeModule === 'team' && (
+                <TeamNotesModule
+                  messages={teamMessages}
+                  notes={itNotes}
+                  onlineUsers={onlineUsers}
+                  assets={db.assets}
+                  operatorName={authUser.displayName}
+                  operatorRole={authUser.role}
+                  onSendMessage={(msg) => {
+                    setTeamMessages((prev) => mergeChatMessage(prev, msg));
+                    teamSocket.sendChatMessage(msg);
+                  }}
+                  onDeleteMessage={(id) => {
+                    setTeamMessages((prev) => prev.filter((m) => m.id !== id));
+                    teamSocket.deleteChatMessage(id);
+                  }}
+                  onUpsertNote={(note) => {
+                    setItNotes((prev) => mergeItNote(prev, note));
+                    teamSocket.upsertNote(note);
+                  }}
+                  onDeleteNote={(id) => {
+                    setItNotes((prev) => prev.filter((n) => n.id !== id));
+                    teamSocket.deleteNote(id);
+                  }}
+                  onJumpToAsset={(branchOrAll) => {
+                    setAssetBranchJump(branchOrAll || 'ALL');
+                    setActiveModule('assets');
+                  }}
+                  onJumpToMaintenance={(code) => {
+                    setPmSearchJump(code);
+                    setActiveModule('maintenance');
+                  }}
+                />
+              )}
+            </>
+          )}
+        </main>
+      </div>
+
+      <BackupRestoreModal
+        isOpen={backupModalOpen}
+        onClose={() => setBackupModalOpen(false)}
+        db={db}
+        onRestore={(restoredDb) => {
+          setDb(restoredDb);
+          storageAdapter.save(restoredDb).catch(() => undefined);
+        }}
+        onResetSeed={() => {
+          storageAdapter.reset().then((fresh) => setDb(fresh));
+        }}
+      />
+
+      <GoogleSheetLinkModal
+        isOpen={sheetModalOpen}
+        editingLink={editingSheetLink}
+        defaultModuleTarget={sheetDefaultTarget}
+        onClose={() => setSheetModalOpen(false)}
+        onSave={handleSaveSheetLink}
+      />
+
+      <DeltaAlertModal
+        isOpen={deltaModalOpen}
+        onClose={() => setDeltaModalOpen(false)}
+        deltas={cmmsDeltas}
+        monitorState={monitorState}
+        selectedStationId={selectedDeltaStationId}
+        onSelectStationId={setSelectedDeltaStationId}
+        syncing={deltaSyncing}
+        syncNotice={deltaSyncNotice}
+        syncError={deltaSyncError}
+        updatingIds={deltaUpdatingIds}
+        onTriggerSync={handleTriggerDeltaSync}
+        onUpdateStatus={handleUpdateDeltaStatus}
+        onAcknowledgeAll={handleAcknowledgeAllDeltas}
+        onOpenModule={(mod, sub) => {
+          setDeltaModalOpen(false);
+          handleNavigate(mod, sub);
+        }}
+        onAskAgent={(stationId) => {
+          setDeltaModalOpen(false);
+          openAgentChat(stationId || 'all');
+        }}
+      />
+
+      <AgentChatModal
+        isOpen={agentChatModalOpen}
+        onClose={() => setAgentChatModalOpen(false)}
+        initialAgentId={selectedChatAgentId}
+        deltas={cmmsDeltas}
+        monitorState={monitorState}
+        operatorName={authUser.displayName}
+        onOpenModule={(mod, sub) => handleNavigate(mod, sub)}
+        onDataMutated={() => {
+          // Agent mutations are applied directly to state and persisted to Firestore via registerAgentLiveContext
+        }}
+      />
+
+      {authUser.role === 'IT Lead' && (
+        <ApprovedEmailsModal
+          isOpen={approvedEmailsModalOpen}
+          onClose={() => setApprovedEmailsModalOpen(false)}
+        />
+      )}
+    </div>
+  );
+}

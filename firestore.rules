@@ -1,0 +1,703 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------- Global Safety Net (Default Deny) ----------
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ---------- Global Primitives ----------
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    function isBootstrappedAdmin() {
+      return isVerifiedUser()
+        && request.auth.token.email == 'aspalacios.ttc@gmail.com';
+    }
+
+    function isAdmin() {
+      return isBootstrappedAdmin()
+        || (isVerifiedUser()
+          && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
+    }
+
+    function isValidId(id) {
+      return id is string
+        && id.size() >= 1
+        && id.size() <= 128
+        && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isParentUserPresent(userId) {
+      return exists(/databases/$(database)/documents/users/$(userId));
+    }
+
+    // ---------- Validation Blueprints ----------
+
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll([
+          'uid',
+          'email',
+          'displayName',
+          'photoURL',
+          'operatorName',
+          'lastLoginAt',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid',
+          'email',
+          'displayName',
+          'photoURL',
+          'operatorName',
+          'lastLoginAt',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.uid)
+        && data.uid == userId
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 160
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80
+        && data.photoURL is string && data.photoURL.size() <= 500
+        && data.operatorName is string && data.operatorName.size() >= 1 && data.operatorName.size() <= 60
+        && data.lastLoginAt is string && data.lastLoginAt.size() >= 1 && data.lastLoginAt.size() <= 40
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCmmsSectionChunk(data, sectionId, userId) {
+      return data.keys().hasAll([
+          'id',
+          'ownerId',
+          'section',
+          'chunkIndex',
+          'totalChunks',
+          'items',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'ownerId',
+          'section',
+          'chunkIndex',
+          'totalChunks',
+          'items',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.id)
+        && data.id == sectionId
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.section is string
+        && data.section.size() >= 1 && data.section.size() <= 40
+        && data.section in [
+          'assets',
+          'maintenanceTasks',
+          'spareParts',
+          'disposalItems',
+          'anydeskEntries',
+          'cctvEntries',
+          'radioEntries',
+          'wifiAuthorizedDevices',
+          'wifiVouchers',
+          'helpdeskReports',
+          'helpdeskTickets',
+          'googleSheetLinks',
+          'assetBundles'
+        ]
+        && data.chunkIndex is int && data.chunkIndex >= 0 && data.chunkIndex <= 100
+        && data.totalChunks is int && data.totalChunks >= 1 && data.totalChunks <= 100
+        && data.items is list
+        && data.items.size() <= 500
+        && (data.items.size() == 0 || data.items[0] is map)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidItNote(data, noteId, userId) {
+      return data.keys().hasAll([
+          'id',
+          'ownerId',
+          'title',
+          'content',
+          'category',
+          'branchLocation',
+          'assetCode',
+          'author',
+          'pinned',
+          'clientCreatedAt',
+          'clientUpdatedAt',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'ownerId',
+          'title',
+          'content',
+          'category',
+          'branchLocation',
+          'assetCode',
+          'author',
+          'pinned',
+          'clientCreatedAt',
+          'clientUpdatedAt',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.id)
+        && data.id == noteId
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 160
+        && data.content is string && data.content.size() >= 1 && data.content.size() <= 8000
+        && data.category is string && data.category.size() >= 1 && data.category.size() <= 32
+        && data.category in ['Handover', 'Runbook', 'Incident', 'Maintenance', 'Config']
+        && data.branchLocation is string && data.branchLocation.size() <= 64
+        && data.assetCode is string && data.assetCode.size() <= 64
+        && data.author is string && data.author.size() >= 1 && data.author.size() <= 80
+        && data.pinned is bool
+        && data.clientCreatedAt is string && data.clientCreatedAt.size() >= 1 && data.clientCreatedAt.size() <= 40
+        && data.clientUpdatedAt is string && data.clientUpdatedAt.size() >= 1 && data.clientUpdatedAt.size() <= 40
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTeamChatMessage(data, messageId, userId) {
+      return data.keys().hasAll([
+          'id',
+          'ownerId',
+          'channel',
+          'sender',
+          'senderRole',
+          'content',
+          'assetCode',
+          'branchLocation',
+          'clientCreatedAt',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'ownerId',
+          'channel',
+          'sender',
+          'senderRole',
+          'content',
+          'assetCode',
+          'branchLocation',
+          'clientCreatedAt',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.id)
+        && data.id == messageId
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.channel is string && data.channel.size() >= 1 && data.channel.size() <= 32
+        && data.channel in ['general-it', 'branch-support', 'maintenance-ops', 'parts-procurement']
+        && data.sender is string && data.sender.size() >= 1 && data.sender.size() <= 80
+        && data.senderRole is string && data.senderRole.size() >= 1 && data.senderRole.size() <= 60
+        && data.content is string && data.content.size() >= 1 && data.content.size() <= 4000
+        && data.assetCode is string && data.assetCode.size() <= 64
+        && data.branchLocation is string && data.branchLocation.size() <= 64
+        && data.clientCreatedAt is string && data.clientCreatedAt.size() >= 1 && data.clientCreatedAt.size() <= 40
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCmmsDelta(data, deltaId, userId) {
+      return data.keys().hasAll([
+          'id',
+          'ownerId',
+          'sourceKey',
+          'sourceTable',
+          'sourceId',
+          'category',
+          'severity',
+          'title',
+          'summary',
+          'status',
+          'acknowledgedBy',
+          'acknowledgedAt',
+          'detectedAt',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'ownerId',
+          'sourceKey',
+          'sourceTable',
+          'sourceId',
+          'category',
+          'severity',
+          'title',
+          'summary',
+          'status',
+          'acknowledgedBy',
+          'acknowledgedAt',
+          'detectedAt',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.id)
+        && data.id == deltaId
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.sourceKey is string && data.sourceKey.size() >= 1 && data.sourceKey.size() <= 200
+        && data.sourceTable is string && data.sourceTable.size() >= 1 && data.sourceTable.size() <= 64
+        && data.sourceId is string && data.sourceId.size() >= 1 && data.sourceId.size() <= 128
+        && data.category is string && data.category.size() >= 1 && data.category.size() <= 80
+        && data.severity is string && data.severity.size() >= 1 && data.severity.size() <= 16
+        && data.severity in ['info', 'warning', 'critical']
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 200
+        && data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 2000
+        && data.status is string && data.status.size() >= 1 && data.status.size() <= 24
+        && data.status in ['unacknowledged', 'acknowledged', 'resolved']
+        && data.acknowledgedBy is string && data.acknowledgedBy.size() <= 80
+        && data.acknowledgedAt is string && data.acknowledgedAt.size() <= 40
+        && data.detectedAt is string && data.detectedAt.size() >= 1 && data.detectedAt.size() <= 40
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMonitorState(data, stateId, userId) {
+      return data.keys().hasAll([
+          'id',
+          'ownerId',
+          'lastCheckedAt',
+          'lastSyncStatus',
+          'lastDeltaCount',
+          'lastError',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'ownerId',
+          'lastCheckedAt',
+          'lastSyncStatus',
+          'lastDeltaCount',
+          'lastError',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.id)
+        && data.id == stateId
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.lastCheckedAt is string && data.lastCheckedAt.size() >= 1 && data.lastCheckedAt.size() <= 40
+        && data.lastSyncStatus is string && data.lastSyncStatus.size() >= 1 && data.lastSyncStatus.size() <= 24
+        && data.lastSyncStatus in ['ok', 'no_deltas', 'error']
+        && data.lastDeltaCount is int && data.lastDeltaCount >= 0 && data.lastDeltaCount <= 10000
+        && data.lastError is string && data.lastError.size() <= 600
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUserPreference(data, prefId, userId) {
+      return data.keys().hasAll([
+          'id',
+          'ownerId',
+          'theme',
+          'officeLayout',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'ownerId',
+          'theme',
+          'officeLayout',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.id)
+        && data.id == prefId
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.theme is string && data.theme.size() >= 1 && data.theme.size() <= 16
+        && data.theme in ['light', 'dark']
+        && data.officeLayout is map && data.officeLayout.keys().size() <= 40
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // ---------- Admins Collection ----------
+    match /admins/{adminUid} {
+      allow get: if isValidId(adminUid) && (isOwner(adminUid) || isAdmin());
+      allow list: if isBootstrappedAdmin();
+      allow create, update, delete: if false;
+    }
+
+    // ---------- Users Collection (PII Isolated) ----------
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isVerifiedUser() && (existing().uid == request.auth.uid || isBootstrappedAdmin());
+
+      allow create: if isVerifiedUser()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (
+            isOwner(userId)
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'email',
+              'displayName',
+              'photoURL',
+              'operatorName',
+              'lastLoginAt',
+              'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if isValidId(userId) && isAdmin();
+
+      // ---------- CMMS Sections Subcollection ----------
+      match /cmmsSections/{sectionId} {
+        allow get: if isValidId(userId)
+          && isValidId(sectionId)
+          && (isOwner(userId) || isAdmin())
+          && isParentUserPresent(userId);
+
+        allow list: if isVerifiedUser()
+          && (existing().ownerId == request.auth.uid || isBootstrappedAdmin());
+
+        allow create: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(sectionId)
+          && isValidCmmsSectionChunk(incoming(), sectionId, userId)
+          && incoming().ownerId == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && isParentUserPresent(userId);
+
+        allow update: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(sectionId)
+          && isValidCmmsSectionChunk(incoming(), sectionId, userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().id == existing().id
+          && incoming().section == existing().section
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && isParentUserPresent(userId)
+          && (
+            isAdmin()
+            || (
+              isOwner(userId)
+              && existing().ownerId == request.auth.uid
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'chunkIndex',
+                'totalChunks',
+                'items',
+                'updatedAt'
+              ])
+            )
+          );
+
+        allow delete: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(sectionId)
+          && (isOwner(userId) || isAdmin())
+          && isParentUserPresent(userId);
+      }
+
+      // ---------- IT Notes Subcollection ----------
+      match /itNotes/{noteId} {
+        allow get: if isValidId(userId)
+          && isValidId(noteId)
+          && (isOwner(userId) || isAdmin())
+          && isParentUserPresent(userId);
+
+        allow list: if isVerifiedUser()
+          && (existing().ownerId == request.auth.uid || isBootstrappedAdmin());
+
+        allow create: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(noteId)
+          && isValidItNote(incoming(), noteId, userId)
+          && incoming().ownerId == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && isParentUserPresent(userId);
+
+        allow update: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(noteId)
+          && isValidItNote(incoming(), noteId, userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().id == existing().id
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && isParentUserPresent(userId)
+          && (
+            isAdmin()
+            || (
+              isOwner(userId)
+              && existing().ownerId == request.auth.uid
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'title',
+                'content',
+                'category',
+                'branchLocation',
+                'assetCode',
+                'author',
+                'pinned',
+                'clientUpdatedAt',
+                'updatedAt'
+              ])
+            )
+          );
+
+        allow delete: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(noteId)
+          && (isOwner(userId) || isAdmin())
+          && isParentUserPresent(userId);
+      }
+
+      // ---------- Team Chat Messages Subcollection ----------
+      match /teamMessages/{messageId} {
+        allow get: if isValidId(userId)
+          && isValidId(messageId)
+          && (isOwner(userId) || isAdmin())
+          && isParentUserPresent(userId);
+
+        allow list: if isVerifiedUser()
+          && (existing().ownerId == request.auth.uid || isBootstrappedAdmin());
+
+        allow create: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(messageId)
+          && isValidTeamChatMessage(incoming(), messageId, userId)
+          && incoming().ownerId == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && isParentUserPresent(userId);
+
+        allow update: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(messageId)
+          && isValidTeamChatMessage(incoming(), messageId, userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().id == existing().id
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && isParentUserPresent(userId)
+          && (
+            isAdmin()
+            || (
+              isOwner(userId)
+              && existing().ownerId == request.auth.uid
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'content',
+                'assetCode',
+                'branchLocation',
+                'updatedAt'
+              ])
+            )
+          );
+
+        allow delete: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(messageId)
+          && (isOwner(userId) || isAdmin())
+          && isParentUserPresent(userId);
+      }
+
+      // ---------- CMMS Deltas Subcollection ----------
+      match /deltas/{deltaId} {
+        allow get: if isValidId(userId)
+          && isValidId(deltaId)
+          && (isOwner(userId) || isAdmin())
+          && isParentUserPresent(userId);
+
+        allow list: if isVerifiedUser()
+          && (existing().ownerId == request.auth.uid || isBootstrappedAdmin());
+
+        allow create: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(deltaId)
+          && isValidCmmsDelta(incoming(), deltaId, userId)
+          && incoming().ownerId == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && isParentUserPresent(userId);
+
+        allow update: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(deltaId)
+          && isValidCmmsDelta(incoming(), deltaId, userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().id == existing().id
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && isParentUserPresent(userId)
+          && (
+            isAdmin()
+            || (
+              isOwner(userId)
+              && existing().ownerId == request.auth.uid
+              && existing().status != 'resolved'
+              && (
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'status',
+                  'acknowledgedBy',
+                  'acknowledgedAt',
+                  'updatedAt'
+                ])
+                || incoming().diff(existing()).affectedKeys().hasOnly([
+                  'category',
+                  'severity',
+                  'title',
+                  'summary',
+                  'detectedAt',
+                  'updatedAt'
+                ])
+              )
+            )
+          );
+
+        allow delete: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(deltaId)
+          && (isOwner(userId) || isAdmin())
+          && isParentUserPresent(userId);
+      }
+
+      // ---------- Monitor State Subcollection ----------
+      match /monitorState/{stateId} {
+        allow get: if isValidId(userId)
+          && isValidId(stateId)
+          && (isOwner(userId) || isAdmin())
+          && isParentUserPresent(userId);
+
+        allow list: if isVerifiedUser()
+          && (existing().ownerId == request.auth.uid || isBootstrappedAdmin());
+
+        allow create: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(stateId)
+          && isValidMonitorState(incoming(), stateId, userId)
+          && incoming().ownerId == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && isParentUserPresent(userId);
+
+        allow update: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(stateId)
+          && isValidMonitorState(incoming(), stateId, userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().id == existing().id
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && isParentUserPresent(userId)
+          && (
+            isAdmin()
+            || (
+              isOwner(userId)
+              && existing().ownerId == request.auth.uid
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'lastCheckedAt',
+                'lastSyncStatus',
+                'lastDeltaCount',
+                'lastError',
+                'updatedAt'
+              ])
+            )
+          );
+
+        allow delete: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(stateId)
+          && (isOwner(userId) || isAdmin())
+          && isParentUserPresent(userId);
+      }
+
+      // ---------- User Preferences Subcollection ----------
+      match /preferences/{prefId} {
+        allow get: if isValidId(userId)
+          && isValidId(prefId)
+          && (isOwner(userId) || isAdmin())
+          && isParentUserPresent(userId);
+
+        allow list: if isVerifiedUser()
+          && (existing().ownerId == request.auth.uid || isBootstrappedAdmin());
+
+        allow create: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(prefId)
+          && isValidUserPreference(incoming(), prefId, userId)
+          && incoming().ownerId == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && isParentUserPresent(userId);
+
+        allow update: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(prefId)
+          && isValidUserPreference(incoming(), prefId, userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().id == existing().id
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && isParentUserPresent(userId)
+          && (
+            isAdmin()
+            || (
+              isOwner(userId)
+              && existing().ownerId == request.auth.uid
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'theme',
+                'officeLayout',
+                'updatedAt'
+              ])
+            )
+          );
+
+        allow delete: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(prefId)
+          && (isOwner(userId) || isAdmin())
+          && isParentUserPresent(userId);
+      }
+    }
+  }
+}
